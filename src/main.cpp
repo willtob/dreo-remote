@@ -185,7 +185,10 @@ void setup() {
 
     auto cfg = M5.config();
     M5Cardputer.begin(cfg, true);  // true = start the keyboard too
-    M5Cardputer.Display.setRotation(1);
+    // M5GFX 0.3.0 gives the Cardputer ADV panel a rotation offset of 1, so
+    // rotation 0 is the 240 x 135 landscape screen with the keyboard below it.
+    // Older M5Stack examples call setRotation(1), which is portrait here.
+    M5Cardputer.Display.setRotation(0);
 
     IrSender.begin(DISABLE_LED_FEEDBACK);
     IrSender.setSendPin(IR_PIN);
