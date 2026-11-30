@@ -10,9 +10,14 @@
 //   t           TIMER
 //   s           MUTE
 //   r           LIGHTS (turns the heater's lights off)
+//   a           set the wake time
 //
 // A key sends that button's code from the Cardputer's IR LED (GPIO 44), the
 // same signal the heater's own remote sends.
+//
+// The wake alarm: the Cardputer sends POWER one hour before the wake time,
+// every day. It joins the Wi-Fi in src/config.h to get the time. POWER
+// toggles the heater, so the heater has to be off when the alarm goes.
 //
 // The codes come from the Flipper Zero IR database
 // (Lucaslhm/Flipper-IRDB, Heaters/Dreo). POWER was confirmed on a Dreo
@@ -23,6 +28,15 @@
 
 #include <M5Cardputer.h>
 #include <IRremote.hpp>
+#include <WiFi.h>
+#include <Preferences.h>
+#include <time.h>
+
+#if __has_include("config.h")
+#include "config.h"
+#else
+#error "Copy src/config.example.h to src/config.h and put your Wi-Fi name and password in it."
+#endif
 
 const int IR_PIN = 44;        // the Cardputer's IR LED
 const int CARRIER_KHZ = 38;   // the remote's carrier frequency
@@ -88,11 +102,44 @@ const int FRAMES_PER_PRESS = 4;
 const int PAUSE_BETWEEN_FRAMES_MS = 8;
 
 // ---------------------------------------------------------------------------
+// The wake alarm.
+// ---------------------------------------------------------------------------
+
+const int HEAT_LEAD_MINUTES = 60;  // POWER goes this long before the wake time
+const int MINUTES_PER_DAY = 24 * 60;
+
+Preferences settings;   // the wake time is kept in flash, under "dreo"
+int wakeMinutes = -1;   // minutes after midnight, or -1 for no alarm
+int lastAlarmDay = -1;  // day of the year the alarm last went, so it goes once
+
+// The minute of the day when the alarm sends POWER.
+int heaterOnMinutes() {
+    return (wakeMinutes - HEAT_LEAD_MINUTES + MINUTES_PER_DAY) % MINUTES_PER_DAY;
+}
+
+// "06:30" for 390.
+String formatMinutes(int minutes) {
+    char text[6];
+    snprintf(text, sizeof(text), "%02d:%02d", minutes / 60, minutes % 60);
+    return String(text);
+}
+
+// The clock starts at 1970 and jumps to the real time once the Cardputer
+// reaches a time server. Any time after 2023 means it has.
+bool clockIsSet() {
+    return time(nullptr) > 1700000000;
+}
+
+// The wake time screen is open, and the digits typed on it so far.
+bool settingWakeTime = false;
+String typedDigits = "";
+
+// ---------------------------------------------------------------------------
 // The screen: 240 x 135 pixels, a grid of 3 columns and 3 rows.
 //
 //   POWER    MODE     TIMER
 //   TEMP +   TEMP -   MUTE
-//   LIGHTS   (what was sent last)
+//   LIGHTS   (the time, the alarm, and what was sent last)
 // ---------------------------------------------------------------------------
 
 const int CELL_W = 76;
@@ -132,20 +179,48 @@ void drawButton(int column, int row, const char* name, const char* key, bool isP
     M5Cardputer.Display.drawString(key, x + CELL_W / 2, y + 30);
 }
 
-// The space right of LIGHTS says which button was sent last.
+// The space right of LIGHTS shows three lines: the time, the alarm, and the
+// button sent last.
+String drawnClockText = "";
+
+// The first line: the time, or why there is no time yet.
+String clockText() {
+    if (clockIsSet()) {
+        time_t now = time(nullptr);
+        struct tm local;
+        localtime_r(&now, &local);
+        return formatMinutes(local.tm_hour * 60 + local.tm_min);
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+        return "Joining Wi-Fi";
+    }
+    return "Getting time";
+}
+
 void drawStatus() {
     int x = COLUMN_X[1];
     int y = ROW_Y[2];
     int width = COLUMN_X[2] + CELL_W - x;
+    int middle = x + width / 2;
+
+    drawnClockText = clockText();
 
     M5Cardputer.Display.fillRect(x, y, width, CELL_H, BLACK);
     M5Cardputer.Display.setTextDatum(middle_center);
-    M5Cardputer.Display.setTextColor(LIGHTGREY);
+
+    M5Cardputer.Display.setTextColor(WHITE);
     M5Cardputer.Display.setFont(&fonts::FreeSans9pt7b);
-    if (lastSent == "") {
-        M5Cardputer.Display.drawString("Dreo heater", x + width / 2, y + CELL_H / 2);
+    M5Cardputer.Display.drawString(drawnClockText, middle, y + 10);
+
+    M5Cardputer.Display.setTextColor(LIGHTGREY);
+    M5Cardputer.Display.setFont(&fonts::Font0);
+    if (wakeMinutes < 0) {
+        M5Cardputer.Display.drawString("No alarm  [a]", middle, y + 25);
     } else {
-        M5Cardputer.Display.drawString("Sent " + lastSent, x + width / 2, y + CELL_H / 2);
+        M5Cardputer.Display.drawString("Heater on at " + formatMinutes(heaterOnMinutes()) + "  [a]", middle, y + 25);
+    }
+    if (lastSent != "") {
+        M5Cardputer.Display.drawString("Sent " + lastSent, middle, y + 35);
     }
 }
 
@@ -180,6 +255,164 @@ void pressButton(int column, int row, const char* name, const char* key, bool is
     drawStatus();
 }
 
+// ---------------------------------------------------------------------------
+// The wake time screen. Type 4 digits, like 0730, and press Enter.
+// ---------------------------------------------------------------------------
+
+// The typed digits as a time, or -1 if they aren't 4 digits of a real time.
+int typedMinutes() {
+    if (typedDigits.length() != 4) {
+        return -1;
+    }
+    int hours = typedDigits.substring(0, 2).toInt();
+    int minutes = typedDigits.substring(2, 4).toInt();
+    if (hours > 23 || minutes > 59) {
+        return -1;
+    }
+    return hours * 60 + minutes;
+}
+
+void drawWakeTimeScreen() {
+    M5Cardputer.Display.fillScreen(BLACK);
+    M5Cardputer.Display.setTextDatum(middle_center);
+
+    M5Cardputer.Display.setTextColor(LIGHTGREY);
+    M5Cardputer.Display.setFont(&fonts::FreeSans9pt7b);
+    M5Cardputer.Display.drawString("Wake time", 120, 14);
+
+    // "07:__" while typing
+    String shown = typedDigits;
+    while (shown.length() < 4) {
+        shown += "_";
+    }
+    shown = shown.substring(0, 2) + ":" + shown.substring(2, 4);
+    M5Cardputer.Display.setTextColor(WHITE);
+    M5Cardputer.Display.setFont(&fonts::FreeSansBold18pt7b);
+    M5Cardputer.Display.drawString(shown, 120, 52);
+
+    M5Cardputer.Display.setFont(&fonts::FreeSans9pt7b);
+    int minutes = typedMinutes();
+    if (minutes >= 0) {
+        int heaterOn = (minutes - HEAT_LEAD_MINUTES + MINUTES_PER_DAY) % MINUTES_PER_DAY;
+        M5Cardputer.Display.setTextColor(GREEN);
+        M5Cardputer.Display.drawString("Heater on at " + formatMinutes(heaterOn), 120, 90);
+    } else if (typedDigits.length() == 4) {
+        M5Cardputer.Display.setTextColor(RED);
+        M5Cardputer.Display.drawString("Not a time", 120, 90);
+    } else {
+        M5Cardputer.Display.setTextColor(LIGHTGREY);
+        M5Cardputer.Display.drawString("Type 4 digits, like 0730", 120, 90);
+    }
+
+    M5Cardputer.Display.setTextColor(LIGHTGREY);
+    M5Cardputer.Display.setFont(&fonts::Font0);
+    M5Cardputer.Display.drawString("Enter save   x no alarm   ` cancel", 120, 122);
+}
+
+void openWakeTimeScreen() {
+    settingWakeTime = true;
+    typedDigits = "";
+    drawWakeTimeScreen();
+}
+
+void closeWakeTimeScreen() {
+    settingWakeTime = false;
+    drawAllButtons();
+}
+
+void saveWakeTime(int minutes) {
+    wakeMinutes = minutes;
+    settings.putInt("wake", wakeMinutes);
+    Serial.printf("[Dreo] Wake time %s\n", minutes < 0 ? "off" : formatMinutes(minutes).c_str());
+}
+
+void handleWakeTimeKeys(const Keyboard_Class::KeysState& keys) {
+    if (keys.enter) {
+        int minutes = typedMinutes();
+        if (minutes >= 0) {
+            saveWakeTime(minutes);
+            closeWakeTimeScreen();
+        }
+        return;
+    }
+    if (keys.del && typedDigits.length() > 0) {
+        typedDigits.remove(typedDigits.length() - 1);
+    }
+    for (char c : keys.word) {
+        if (c == '`') {
+            closeWakeTimeScreen();
+            return;
+        }
+        if (c == 'x') {
+            saveWakeTime(-1);
+            closeWakeTimeScreen();
+            return;
+        }
+        if (c >= '0' && c <= '9' && typedDigits.length() < 4) {
+            typedDigits += c;
+        }
+    }
+    drawWakeTimeScreen();
+}
+
+// Sends POWER once a day, HEAT_LEAD_MINUTES before the wake time.
+void checkAlarm() {
+    if (wakeMinutes < 0 || !clockIsSet()) {
+        return;
+    }
+    time_t now = time(nullptr);
+    struct tm local;
+    localtime_r(&now, &local);
+    int nowMinutes = local.tm_hour * 60 + local.tm_min;
+    if (nowMinutes != heaterOnMinutes() || local.tm_yday == lastAlarmDay) {
+        return;
+    }
+    lastAlarmDay = local.tm_yday;
+
+    if (settingWakeTime) {
+        sendFrame(POWER_FRAME);
+        Serial.println("[Dreo] Sent POWER (alarm)");
+    } else {
+        pressButton(0, 0, "POWER", "Enter", true, POWER_FRAME);
+    }
+    lastSent = "POWER (alarm)";
+    if (!settingWakeTime) {
+        drawStatus();
+    }
+}
+
+void handleRemoteKeys(const Keyboard_Class::KeysState& keys) {
+    if (keys.enter) {
+        pressButton(0, 0, "POWER", "Enter", true, POWER_FRAME);
+    }
+
+    // keys.word holds the character keys that are down right now
+    for (char c : keys.word) {
+        if (c == 'm') {
+            pressButton(1, 0, "MODE", "m", false, MODE_FRAME);
+        }
+        if (c == 't') {
+            pressButton(2, 0, "TIMER", "t", false, TIMER_FRAME);
+        }
+        if (c == ';') {
+            pressButton(0, 1, "TEMP +", "; (up)", false, TEMP_UP_FRAME);
+        }
+        if (c == '.') {
+            pressButton(1, 1, "TEMP -", ". (down)", false, TEMP_DOWN_FRAME);
+        }
+        if (c == 's') {
+            pressButton(2, 1, "MUTE", "s", false, MUTE_FRAME);
+        }
+        if (c == 'r') {
+            pressButton(0, 2, "LIGHTS", "r", false, LIGHTS_FRAME);
+        }
+        if (c == 'a') {
+            openWakeTimeScreen();
+            return;
+        }
+    }
+}
+
 void setup() {
     Serial.begin(115200);
 
@@ -193,6 +426,15 @@ void setup() {
     IrSender.begin(DISABLE_LED_FEEDBACK);
     IrSender.setSendPin(IR_PIN);
 
+    settings.begin("dreo", false);
+    wakeMinutes = settings.getInt("wake", -1);
+
+    // The Cardputer keeps reconnecting on its own if the Wi-Fi drops, and the
+    // time server is asked again every hour.
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    configTzTime(TIME_ZONE, "pool.ntp.org", "time.google.com");
+
     drawAllButtons();
     Serial.println("[Dreo] Ready.");
 }
@@ -202,32 +444,18 @@ void loop() {
 
     if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
         Keyboard_Class::KeysState keys = M5Cardputer.Keyboard.keysState();
-
-        if (keys.enter) {
-            pressButton(0, 0, "POWER", "Enter", true, POWER_FRAME);
+        if (settingWakeTime) {
+            handleWakeTimeKeys(keys);
+        } else {
+            handleRemoteKeys(keys);
         }
+    }
 
-        // keys.word holds the character keys that are down right now
-        for (char c : keys.word) {
-            if (c == 'm') {
-                pressButton(1, 0, "MODE", "m", false, MODE_FRAME);
-            }
-            if (c == 't') {
-                pressButton(2, 0, "TIMER", "t", false, TIMER_FRAME);
-            }
-            if (c == ';') {
-                pressButton(0, 1, "TEMP +", "; (up)", false, TEMP_UP_FRAME);
-            }
-            if (c == '.') {
-                pressButton(1, 1, "TEMP -", ". (down)", false, TEMP_DOWN_FRAME);
-            }
-            if (c == 's') {
-                pressButton(2, 1, "MUTE", "s", false, MUTE_FRAME);
-            }
-            if (c == 'r') {
-                pressButton(0, 2, "LIGHTS", "r", false, LIGHTS_FRAME);
-            }
-        }
+    checkAlarm();
+
+    // Redraw the status when the minute changes or the clock gets set.
+    if (!settingWakeTime && clockText() != drawnClockText) {
+        drawStatus();
     }
 
     delay(10);

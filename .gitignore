@@ -3,3 +3,5 @@
 # The Cardputer slot backup holds another app's firmware; it stays local.
 backup/
 .DS_Store
+# The Wi-Fi password lives here.
+src/config.h

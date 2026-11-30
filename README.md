@@ -13,6 +13,26 @@ The screen shows the remote's seven buttons. Each has a key:
 | `t` | TIMER |
 | `s` | MUTE |
 | `r` | LIGHTS (turns the lights off) |
+| `a` | Set the wake time |
+
+## Wake alarm
+
+The Cardputer sends POWER one hour before the wake time, every day. The heater's own TIMER button can't do this: on the Atom 316 it sets an auto-off timer and works only while the heater runs.
+
+Press `a`, type the wake time as 4 digits (`0730`), and press Enter. `x` on that screen turns the alarm off, and `` ` `` closes it without a change. The wake time stays in flash through a restart. The space right of LIGHTS shows the time and when the heater turns on.
+
+The Cardputer joins your Wi-Fi to get the time, so it needs `src/config.h`:
+
+```bash
+cp src/config.example.h src/config.h
+```
+
+Put your Wi-Fi name and password in it, and change `TIME_ZONE` if you're not on Central European Time. Git ignores `src/config.h`.
+
+For the alarm to work:
+
+- The heater has to be off when the alarm goes. POWER toggles the heater, so a heater left on gets turned off.
+- The Cardputer stays on USB power overnight, with the IR LED pointing at the heater.
 
 ## The codes
 
@@ -36,7 +56,7 @@ These were captured from another Dreo heater. POWER works on an Atom 316 (tested
 ~/.platformio/penv/bin/pio run
 ```
 
-Libraries: M5Cardputer and IRremote. The IR LED is on GPIO 44.
+Libraries: M5Cardputer and IRremote. The build stops with an error until `src/config.h` exists. The IR LED is on GPIO 44.
 
 ## Loading it next to Launcher
 
