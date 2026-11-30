@@ -9,7 +9,7 @@
 //   m           MODE
 //   t           TIMER
 //   s           MUTE
-//   r           ROTATE
+//   r           LIGHTS (turns the heater's lights off)
 //
 // A key sends that button's code from the Cardputer's IR LED (GPIO 44), the
 // same signal the heater's own remote sends.
@@ -76,9 +76,9 @@ const uint16_t MUTE_FRAME[] = {1300, 406, 1276, 407, 434, 1215, 1298, 408, 1274,
 //                             1          0          0          0          0          0
                                1296, 411, 440, 1208, 464, 1208, 463, 1208, 464, 1208, 464};
 
-// ROTATE: 0xD90
+// LIGHTS: 0xD90. This button turns the heater's lights off.
 //                               1          1          0          1          1          0
-const uint16_t ROTATE_FRAME[] = {1296, 411, 1271, 412, 439, 1233, 1280, 404, 1279, 405, 436, 1236,
+const uint16_t LIGHTS_FRAME[] = {1296, 411, 1271, 412, 439, 1233, 1280, 404, 1279, 405, 436, 1236,
 //                               0          1          0          0          0          0
                                  436, 1236, 1277, 405, 436, 1236, 436, 1236, 436, 1235, 437};
 
@@ -92,7 +92,7 @@ const int PAUSE_BETWEEN_FRAMES_MS = 8;
 //
 //   POWER    MODE     TIMER
 //   TEMP +   TEMP -   MUTE
-//   ROTATE   (what was sent last)
+//   LIGHTS   (what was sent last)
 // ---------------------------------------------------------------------------
 
 const int CELL_W = 76;
@@ -132,7 +132,7 @@ void drawButton(int column, int row, const char* name, const char* key, bool isP
     M5Cardputer.Display.drawString(key, x + CELL_W / 2, y + 30);
 }
 
-// The space right of ROTATE says which button was sent last.
+// The space right of LIGHTS says which button was sent last.
 void drawStatus() {
     int x = COLUMN_X[1];
     int y = ROW_Y[2];
@@ -157,7 +157,7 @@ void drawAllButtons() {
     drawButton(0, 1, "TEMP +", "; (up)", false, false);
     drawButton(1, 1, "TEMP -", ". (down)", false, false);
     drawButton(2, 1, "MUTE", "s", false, false);
-    drawButton(0, 2, "ROTATE", "r", false, false);
+    drawButton(0, 2, "LIGHTS", "r", false, false);
     drawStatus();
 }
 
@@ -225,7 +225,7 @@ void loop() {
                 pressButton(2, 1, "MUTE", "s", false, MUTE_FRAME);
             }
             if (c == 'r') {
-                pressButton(0, 2, "ROTATE", "r", false, ROTATE_FRAME);
+                pressButton(0, 2, "LIGHTS", "r", false, LIGHTS_FRAME);
             }
         }
     }

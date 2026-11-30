@@ -12,7 +12,7 @@ The screen shows the remote's seven buttons. Each has a key:
 | `m` | MODE |
 | `t` | TIMER |
 | `s` | MUTE |
-| `r` | ROTATE |
+| `r` | LIGHTS (turns the lights off) |
 
 ## The codes
 
@@ -26,7 +26,7 @@ The screen shows the remote's seven buttons. Each has a key:
 | Mode | `0xD84` |
 | Timer | `0xD88` |
 | Mute | `0xDA0` |
-| Rotate | `0xD90` |
+| Lights off | `0xD90` |
 
 These were captured from another Dreo heater. POWER works on an Atom 316 (tested 2026-11-30); the other buttons have not been tested on one yet.
 
