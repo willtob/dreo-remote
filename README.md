@@ -2,7 +2,17 @@
 
 Firmware for the M5Stack Cardputer ADV that sends the power code of a Dreo heater remote from the Cardputer's IR LED. Built for a Dreo Atom 316 (DR-HSH006), which has an IR remote and no Wi-Fi.
 
-Press Enter and the Cardputer sends POWER.
+The screen shows the remote's seven buttons. Each has a key:
+
+| Key | Button |
+|---|---|
+| Enter | POWER |
+| `;` (up arrow) | TEMP + |
+| `.` (down arrow) | TEMP − |
+| `m` | MODE |
+| `t` | TIMER |
+| `s` | MUTE |
+| `r` | ROTATE |
 
 ## The codes
 
@@ -18,7 +28,7 @@ Press Enter and the Cardputer sends POWER.
 | Mute | `0xDA0` |
 | Rotate | `0xD90` |
 
-These were captured from another Dreo heater. They have not been confirmed on an Atom 316 yet.
+These were captured from another Dreo heater. POWER works on an Atom 316 (tested 2026-11-30); the other buttons have not been tested on one yet.
 
 ## Build
 
