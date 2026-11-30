@@ -111,6 +111,7 @@ const int MINUTES_PER_DAY = 24 * 60;
 Preferences settings;   // the wake time is kept in flash, under "dreo"
 int wakeMinutes = -1;   // minutes after midnight, or -1 for no alarm
 int lastAlarmDay = -1;  // day of the year the alarm last went, so it goes once
+int lastAlarmMinutes = -1;  // when the alarm last sent POWER, or -1 if it hasn't
 
 // The minute of the day when the alarm sends POWER.
 int heaterOnMinutes() {
@@ -180,7 +181,8 @@ void drawButton(int column, int row, const char* name, const char* key, bool isP
 }
 
 // The space right of LIGHTS shows three lines: the time, the alarm, and the
-// button sent last.
+// button sent last. Once the alarm has gone, the third line says when, and
+// key presses don't replace it, so in the morning you can see that it went.
 String drawnClockText = "";
 
 // The first line: the time, or why there is no time yet.
@@ -219,7 +221,10 @@ void drawStatus() {
     } else {
         M5Cardputer.Display.drawString("Heater on at " + formatMinutes(heaterOnMinutes()) + "  [a]", middle, y + 25);
     }
-    if (lastSent != "") {
+    if (lastAlarmMinutes >= 0) {
+        M5Cardputer.Display.setTextColor(GREEN);
+        M5Cardputer.Display.drawString("Alarm sent POWER " + formatMinutes(lastAlarmMinutes), middle, y + 35);
+    } else if (lastSent != "") {
         M5Cardputer.Display.drawString("Sent " + lastSent, middle, y + 35);
     }
 }
@@ -323,6 +328,9 @@ void closeWakeTimeScreen() {
 void saveWakeTime(int minutes) {
     wakeMinutes = minutes;
     settings.putInt("wake", wakeMinutes);
+    // A new wake time can go off today, even if the old one already did.
+    lastAlarmDay = -1;
+    lastAlarmMinutes = -1;
     Serial.printf("[Dreo] Wake time %s\n", minutes < 0 ? "off" : formatMinutes(minutes).c_str());
 }
 
@@ -368,16 +376,13 @@ void checkAlarm() {
         return;
     }
     lastAlarmDay = local.tm_yday;
+    lastAlarmMinutes = nowMinutes;
+    Serial.printf("[Dreo] Alarm at %s\n", formatMinutes(nowMinutes).c_str());
 
     if (settingWakeTime) {
         sendFrame(POWER_FRAME);
-        Serial.println("[Dreo] Sent POWER (alarm)");
     } else {
         pressButton(0, 0, "POWER", "Enter", true, POWER_FRAME);
-    }
-    lastSent = "POWER (alarm)";
-    if (!settingWakeTime) {
-        drawStatus();
     }
 }
 
@@ -436,7 +441,7 @@ void setup() {
     configTzTime(TIME_ZONE, "pool.ntp.org", "time.google.com");
 
     drawAllButtons();
-    Serial.println("[Dreo] Ready.");
+    Serial.printf("[Dreo] Ready. Wake time %s\n", wakeMinutes < 0 ? "off" : formatMinutes(wakeMinutes).c_str());
 }
 
 void loop() {

@@ -19,7 +19,7 @@ The screen shows the remote's seven buttons. Each has a key:
 
 The Cardputer sends POWER one hour before the wake time, every day. The heater's own TIMER button can't do this: on the Atom 316 it sets an auto-off timer and works only while the heater runs.
 
-Press `a`, type the wake time as 4 digits (`0730`), and press Enter. `x` on that screen turns the alarm off, and `` ` `` closes it without a change. The wake time stays in flash through a restart. The space right of LIGHTS shows the time and when the heater turns on.
+Press `a`, type the wake time as 4 digits (`0730`), and press Enter. `x` on that screen turns the alarm off, and `` ` `` closes it without a change. The wake time stays in flash through a restart. The space right of LIGHTS shows the time and when the heater turns on. After the alarm goes, it shows "Alarm sent POWER" and the time it went, and key presses don't replace that line.
 
 The Cardputer joins your Wi-Fi to get the time, so it needs `src/config.h`:
 
