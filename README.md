@@ -1,0 +1,33 @@
+# Dreo heater remote for the Cardputer ADV
+
+Firmware for the M5Stack Cardputer ADV that sends the power code of a Dreo heater remote from the Cardputer's IR LED. Built for a Dreo Atom 316 (DR-HSH006), which has an IR remote and no Wi-Fi.
+
+Press Enter and the Cardputer sends POWER.
+
+## The codes
+
+`Dreo_Heater.ir` comes from the Flipper Zero IR database ([Lucaslhm/Flipper-IRDB](https://github.com/Lucaslhm/Flipper-IRDB/tree/main/Heaters/Dreo)). Each button is a 12-bit code on a 38 kHz carrier. A 1 bit is about 1250 µs on and 400 µs off, and a 0 bit is about 400 µs on and 1250 µs off.
+
+| Button | Code |
+|---|---|
+| Power | `0xD81` |
+| Temp + | `0xD82` |
+| Temp − | `0xD92` |
+| Mode | `0xD84` |
+| Timer | `0xD88` |
+| Mute | `0xDA0` |
+| Rotate | `0xD90` |
+
+These were captured from another Dreo heater. They have not been confirmed on an Atom 316 yet.
+
+## Build
+
+```bash
+~/.platformio/penv/bin/pio run
+```
+
+Libraries: M5Cardputer and IRremote. The IR LED is on GPIO 44.
+
+## Loading it next to Launcher
+
+`pio run -t upload` writes a new partition table and erases bmorcelli's Launcher. To keep Launcher, write `firmware.bin` into one of Launcher's app slots and point the OTA data at it with esptool. Read the partition table at 0x8000 first, because the slot addresses depend on the Launcher setup.
