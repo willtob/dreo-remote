@@ -1,6 +1,9 @@
-// Dreo heater remote on the M5Stack Cardputer ADV.
+// Heater and AC remote on the M5Stack Cardputer ADV.
 //
-// The remote screen shows the seven buttons of the Dreo remote. Each one has
+// Tab switches between two remote screens: the Dreo heater and a Daitsu air
+// conditioner. The tabs in the status bar show which one is open.
+//
+// The heater screen shows the seven buttons of the Dreo remote. Each one has
 // a key on the Cardputer's keyboard, and the screen shows that key next to
 // the button:
 //
@@ -36,6 +39,22 @@
 // The codes come from the Flipper Zero IR database
 // (Lucaslhm/Flipper-IRDB, Heaters/Dreo). POWER was confirmed on a Dreo
 // Atom 316 on 2026-11-30.
+//
+// The AC screen keeps the AC's settings and sends all of them with every
+// change, like the AC's own remote. The frame is built in gree_ac.h. Its keys:
+//
+//   Enter       POWER
+//   ; (up)      temperature up
+//   . (down)    temperature down
+//   m           MODE: auto, cool, dry, fan, heat
+//   f           FAN: auto, low, medium, high
+//   s           SWING on or off
+//   l           LIGHT on the indoor unit on or off
+//   t           TURBO on or off
+//
+// POWER sends at once. The other keys change the screen at once and send
+// 0.4 seconds after the last key, so holding a key sends one frame at the
+// end. While the AC is off, changes are kept and go with the next POWER.
 
 #define DISABLE_CODE_FOR_RECEIVER  // we only send, never receive
 #define SEND_PWM_BY_TIMER          // the ESP32 makes the 38 kHz carrier in hardware
@@ -45,6 +64,8 @@
 #include <WiFi.h>
 #include <Preferences.h>
 #include <time.h>
+
+#include "gree_ac.h"
 
 #if __has_include("config.h")
 #include "config.h"
@@ -152,6 +173,43 @@ const uint8_t KEY_DOWN = '.';
 const uint8_t KEY_LEFT = ',';
 const uint8_t KEY_RIGHT = '/';
 const uint8_t KEY_CANCEL = '`';
+const uint8_t KEY_SWITCH_DEVICE = KEY_TAB;
+
+// The two remote screens.
+enum Device { DEVICE_HEATER, DEVICE_AC, DEVICE_COUNT };
+const char* const DEVICE_NAMES[DEVICE_COUNT] = {"Heater", "AC"};
+Device currentDevice = DEVICE_HEATER;
+
+// ---------------------------------------------------------------------------
+// The air conditioner.
+// ---------------------------------------------------------------------------
+
+// The parts of the AC screen. A key changes one of them.
+enum AcItem {
+    AC_POWER,
+    AC_TEMP_UP,
+    AC_TEMP_DOWN,
+    AC_MODE,
+    AC_FAN,
+    AC_SWING,
+    AC_LIGHT,
+    AC_TURBO,
+    AC_ITEM_COUNT,
+};
+
+const char* const AC_ITEM_NAMES[AC_ITEM_COUNT] = {"POWER", "TEMP", "TEMP", "MODE", "FAN", "SWING", "LIGHT", "TURBO"};
+const char* const AC_MODE_NAMES[gree::MODE_COUNT] = {"Auto", "Cool", "Dry", "Fan", "Heat"};
+const char* const AC_FAN_NAMES[gree::FAN_COUNT] = {"Auto", "Low", "Med", "High"};
+
+// The AC's settings, as the Cardputer last sent them. Kept in flash under
+// "ac". The light starts on, because the AC's own remote leaves it on.
+gree::State ac = {false, gree::MODE_COOL, 24, gree::FAN_AUTO, false, true, false};
+
+// Changes other than POWER wait this long for another key before they send.
+const unsigned long AC_SEND_DELAY_MS = 400;
+bool acSendPending = false;
+unsigned long acSendAtMs = 0;
+AcItem acPendingItem = AC_POWER;
 
 // ---------------------------------------------------------------------------
 // The wake alarm.
@@ -208,19 +266,29 @@ int clockMinutes = -1;   // the minute of the day, or -1 while the clock isn't s
 int wifiBars = 0;        // 0 for no Wi-Fi, 1 to 4 for the signal strength
 int batteryPercent = -1; // 0 to 100, or -1 if the board can't measure it
 
-// The button sent last. Its cell stays lit for FLASH_MS and the status bar
+// What was sent last. Its cell stays lit for FLASH_MS and the status bar
 // names it for SENT_NOTICE_MS.
 const unsigned long FLASH_MS = 250;
 const unsigned long SENT_NOTICE_MS = 2000;
-int sentButton = NO_BUTTON;
+const int NO_ITEM = -1;
+Device sentDevice = DEVICE_HEATER;
+int sentItem = NO_ITEM;  // a ButtonId for the heater, an AcItem for the AC
+const char* sentName = "";
 unsigned long sentAtMs = 0;
 
+void markSent(Device device, int item, const char* name) {
+    sentDevice = device;
+    sentItem = item;
+    sentName = name;
+    sentAtMs = millis();
+}
+
 bool flashIsOn() {
-    return sentButton != NO_BUTTON && millis() - sentAtMs < FLASH_MS;
+    return sentItem != NO_ITEM && millis() - sentAtMs < FLASH_MS;
 }
 
 bool sentNoticeIsOn() {
-    return sentButton != NO_BUTTON && millis() - sentAtMs < SENT_NOTICE_MS;
+    return sentItem != NO_ITEM && millis() - sentAtMs < SENT_NOTICE_MS;
 }
 
 // The wake time screen. It edits a copy of the wake time, and Enter saves
@@ -275,10 +343,18 @@ const uint16_t COLOR_DARK = rgb(12, 16, 24);        // text on a light fill
 const uint16_t COLOR_ALARM = rgb(255, 184, 28);     // the wake time, and anything still waiting
 const uint16_t COLOR_GOOD = rgb(72, 220, 120);      // sent
 const uint16_t COLOR_BAD = rgb(255, 96, 80);        // off or missing
+const uint16_t COLOR_SETTING_ON = rgb(28, 120, 68); // an AC setting that is on
+
+// The AC's modes each have a color for the temperature: auto, cool, dry,
+// fan and heat.
+const uint16_t AC_MODE_COLORS[gree::MODE_COUNT] = {
+    rgb(72, 220, 120), rgb(90, 180, 255), rgb(90, 220, 220), rgb(214, 222, 232), rgb(255, 140, 40),
+};
 
 const lgfx::IFont* const FONT_BOLD = &fonts::FreeSansBold9pt7b;  // capitals 13 pixels tall
 const lgfx::IFont* const FONT_PLAIN = &fonts::FreeSans9pt7b;
 const lgfx::IFont* const FONT_SMALL = &fonts::DejaVu12;
+const lgfx::IFont* const FONT_TINY = &fonts::DejaVu9;
 const lgfx::IFont* const FONT_TIME = &fonts::FreeSansBold24pt7b;  // digits 34 pixels tall
 
 M5Canvas canvas;
@@ -289,6 +365,11 @@ bool screenDirty = true;         // the screen needs drawing again
 bool drawnFlash = false;
 bool drawnSentNotice = false;
 bool drawnAlarmNotice = false;
+
+// True while this item's cell is lit for a send.
+bool itemIsLit(Device device, int item) {
+    return drawnFlash && sentDevice == device && sentItem == item;
+}
 
 // Draws text with its baseline at y. The datum says which end x is.
 void drawText(const char* text, int x, int y, const lgfx::IFont* font, uint16_t color,
@@ -336,6 +417,28 @@ int drawKey(int x, int y, const char* label, KeySymbol symbol = SYMBOL_NONE, boo
     return width;
 }
 
+// The device tabs: a small Tab key, then one label per device. The open
+// device's label is light, like a key badge.
+void drawDeviceTabs(int x) {
+    gfx->setFont(FONT_TINY);
+    int keyWidth = gfx->textWidth("Tab") + 8;
+    gfx->fillRoundRect(x, 3, keyWidth, 14, 3, COLOR_QUIET);
+    drawText("Tab", x + keyWidth / 2, 14, FONT_TINY, COLOR_DARK, lgfx::textdatum_t::baseline_center);
+    x += keyWidth + 6;
+
+    for (int device = 0; device < DEVICE_COUNT; device++) {
+        const char* name = DEVICE_NAMES[device];
+        int width = textWidth(name, FONT_SMALL) + 10;
+        if (device == currentDevice) {
+            gfx->fillRoundRect(x, 2, width, 16, 4, COLOR_KEY);
+            drawText(name, x + width / 2, 15, FONT_SMALL, COLOR_DARK, lgfx::textdatum_t::baseline_center);
+        } else {
+            drawText(name, x + width / 2, 15, FONT_SMALL, COLOR_QUIET, lgfx::textdatum_t::baseline_center);
+        }
+        x += width + 2;
+    }
+}
+
 // The top line has the time, a message, the Wi-Fi signal and the battery.
 void drawStatusBar() {
     gfx->fillRect(0, 0, SCREEN_W, STATUS_H, COLOR_BAR);
@@ -346,15 +449,22 @@ void drawStatusBar() {
         drawText("--:--", 5, 16, FONT_BOLD, COLOR_QUIET);
     }
 
-    // One message at a time. The button just sent comes first.
+    // One message at a time. What was just sent comes first. A send from the
+    // other screen, like the heater alarm, names its device.
     if (drawnSentNotice) {
         char message[24];
-        snprintf(message, sizeof(message), "Sent %s", BUTTONS[sentButton].name);
+        if (sentDevice == currentDevice) {
+            snprintf(message, sizeof(message), "Sent %s", sentName);
+        } else {
+            snprintf(message, sizeof(message), "%s %s", DEVICE_NAMES[sentDevice], sentName);
+        }
         drawText(message, 62, 16, FONT_PLAIN, COLOR_GOOD);
     } else if (settingWakeTime) {
         drawText("Wake time", 62, 16, FONT_PLAIN, COLOR_ALARM);
     } else if (clockMinutes < 0) {
         drawText(wifiBars > 0 ? "Getting time" : "Joining Wi-Fi", 62, 16, FONT_PLAIN, COLOR_ALARM);
+    } else {
+        drawDeviceTabs(62);
     }
 
     // The Wi-Fi signal is four bars, lit by its strength. A red line crosses
@@ -394,7 +504,7 @@ void drawStatusBar() {
 void drawButtonCell(int column, int row, ButtonId id, const char* keyLabel, KeySymbol symbol = SYMBOL_NONE) {
     int x = COLUMN_X[column];
     int y = ROW_Y[row];
-    bool lit = drawnFlash && sentButton == id;
+    bool lit = itemIsLit(DEVICE_HEATER, id);
 
     uint16_t fill = COLOR_CELL;
     if (id == BUTTON_POWER) {
@@ -414,8 +524,8 @@ void drawButtonCell(int column, int row, ButtonId id, const char* keyLabel, KeyS
 void drawTempCell(int column, int row) {
     int x = COLUMN_X[column];
     int y = ROW_Y[row];
-    bool upLit = drawnFlash && sentButton == BUTTON_TEMP_UP;
-    bool downLit = drawnFlash && sentButton == BUTTON_TEMP_DOWN;
+    bool upLit = itemIsLit(DEVICE_HEATER, BUTTON_TEMP_UP);
+    bool downLit = itemIsLit(DEVICE_HEATER, BUTTON_TEMP_DOWN);
     bool lit = upLit || downLit;
 
     gfx->fillRoundRect(x, y, CELL_W, CELL_H, 5, lit ? COLOR_TEXT : COLOR_CELL);
@@ -465,6 +575,107 @@ void drawRemoteScreen() {
     drawButtonCell(1, 1, BUTTON_TIMER, "T");
     drawButtonCell(1, 2, BUTTON_LIGHTS, "L");
     drawAlarmStrip();
+}
+
+// ---------------------------------------------------------------------------
+// The AC screen.
+//
+//   20:41  [Tab] Heater [AC]            Wi-Fi  battery
+//   [Enter] POWER           [up]    24 °C
+//   [M] MODE                        Cool       the temperature, mode and power
+//   [F] FAN         Auto    [down]  On
+//   [S] SWING               [L] LIGHT          green while on, grey while off
+//                           [T] TURBO
+// ---------------------------------------------------------------------------
+
+// SWING, LIGHT and TURBO are settings that are on or off. A setting's cell
+// is green while it is on. While it is off, the cell is plain and its name
+// is grey.
+enum CellSetting { NOT_A_SETTING, SETTING_OFF, SETTING_ON };
+
+CellSetting settingOf(bool on) {
+    return on ? SETTING_ON : SETTING_OFF;
+}
+
+// Draws an AC cell with its key badge and name, and returns true if the cell
+// is lit for a send.
+bool drawAcCell(int x, int y, int height, AcItem item, const char* keyLabel, KeySymbol symbol = SYMBOL_NONE,
+                CellSetting setting = NOT_A_SETTING) {
+    bool lit = itemIsLit(DEVICE_AC, item);
+    uint16_t fill = COLOR_CELL;
+    uint16_t name = COLOR_TEXT;
+    if (item == AC_POWER) {
+        fill = COLOR_POWER;
+    } else if (setting == SETTING_ON) {
+        fill = COLOR_SETTING_ON;
+    } else if (setting == SETTING_OFF) {
+        name = COLOR_QUIET;
+    }
+    if (lit) {
+        fill = COLOR_TEXT;
+        name = COLOR_DARK;
+    }
+    gfx->fillRoundRect(x, y, CELL_W, height, 5, fill);
+
+    int keyY = y + (height - KEY_H) / 2;
+    int keyWidth = drawKey(x + 3, keyY, keyLabel, symbol, lit);
+    drawText(AC_ITEM_NAMES[item], x + 3 + keyWidth + 6, keyY + 16, FONT_BOLD, name);
+    return lit;
+}
+
+// The temperature in large digits in the mode's color, with the up and down
+// keys at its left. The mode and On or Off sit at its right. The digits are
+// grey while the AC is off.
+void drawAcTemperature(int x, int y, int height, const gree::State& state) {
+    bool upLit = itemIsLit(DEVICE_AC, AC_TEMP_UP);
+    bool downLit = itemIsLit(DEVICE_AC, AC_TEMP_DOWN);
+    bool lit = upLit || downLit;
+    gfx->fillRoundRect(x, y, CELL_W, height, 5, lit ? COLOR_TEXT : COLOR_CELL);
+    drawKey(x + 4, y + 5, "", SYMBOL_UP, upLit);
+    drawKey(x + 4, y + height - 5 - KEY_H, "", SYMBOL_DOWN, downLit);
+
+    uint16_t modeColor = AC_MODE_COLORS[state.mode];
+    uint16_t ink = lit ? COLOR_DARK : COLOR_TEXT;
+    char temp[8];
+    snprintf(temp, sizeof(temp), "%d", state.temp);
+    int digitsX = x + 28;
+    drawText(temp, digitsX, y + 45, FONT_TIME, lit ? COLOR_DARK : state.power ? modeColor : COLOR_QUIET);
+
+    // The font has no degree sign, so it is a small ring.
+    int right = digitsX + textWidth(temp, FONT_TIME) + 2;
+    gfx->drawCircle(right + 3, y + 10, 3, ink);
+    gfx->drawCircle(right + 3, y + 10, 2, ink);
+    drawText("C", right + 8, y + 20, FONT_PLAIN, ink);
+
+    drawText(AC_MODE_NAMES[state.mode], right, y + 36, FONT_SMALL, lit ? COLOR_DARK : modeColor);
+    if (state.power) {
+        drawText("On", right, y + 51, FONT_SMALL, lit ? COLOR_DARK : COLOR_GOOD);
+    } else {
+        drawText("Off", right, y + 51, FONT_SMALL, lit ? COLOR_DARK : COLOR_BAD);
+    }
+}
+
+void drawAcScreen() {
+    // The screen shows what the AC gets: auto mode uses 25 degrees and dry
+    // mode the low fan.
+    gree::State shown = gree::normalized(ac);
+    const int left = COLUMN_X[0];
+    const int right = COLUMN_X[1];
+
+    drawAcCell(left, ROW_Y[0], CELL_H, AC_POWER, "", SYMBOL_ENTER);
+    drawAcCell(left, ROW_Y[1], CELL_H, AC_MODE, "M");
+
+    bool lit = drawAcCell(left, ROW_Y[2], CELL_H, AC_FAN, "F");
+    uint16_t fanColor = shown.mode == gree::MODE_DRY ? COLOR_QUIET : COLOR_TEXT;
+    drawText(AC_FAN_NAMES[shown.fan], left + CELL_W - 6, ROW_Y[2] + 19, FONT_PLAIN, lit ? COLOR_DARK : fanColor,
+             lgfx::textdatum_t::baseline_right);
+
+    drawAcCell(left, ALARM_Y, ALARM_H, AC_SWING, "S", SYMBOL_NONE, settingOf(shown.swing));
+
+    drawAcTemperature(right, ROW_Y[0], ROW_Y[1] + CELL_H - ROW_Y[0], shown);
+
+    drawAcCell(right, ROW_Y[2], CELL_H, AC_LIGHT, "L", SYMBOL_NONE, settingOf(shown.light));
+    drawAcCell(right, ALARM_Y, ALARM_H, AC_TURBO, "T", SYMBOL_NONE, settingOf(shown.turbo));
 }
 
 // Draws one entry of the key legend, a badge and what it does, and returns
@@ -569,6 +780,8 @@ void render() {
     drawStatusBar();
     if (settingWakeTime) {
         drawWakeTimeScreen();
+    } else if (currentDevice == DEVICE_AC) {
+        drawAcScreen();
     } else {
         drawRemoteScreen();
     }
@@ -595,12 +808,125 @@ void sendFrame(const uint16_t frame[]) {
 // Lights the button on the screen, then sends its frame. The loop puts the
 // button back after FLASH_MS.
 void sendButton(ButtonId id) {
-    sentButton = id;
-    sentAtMs = millis();
+    markSent(DEVICE_HEATER, id, BUTTONS[id].name);
     render();  // show the lit button first, because the frames take 110 ms
     sendFrame(BUTTONS[id].frame);
     Serial.printf("[Dreo] Sent %s\n", BUTTONS[id].name);
     sentAtMs = millis();
+}
+
+// Sends the AC's whole state in one frame and lights the item that changed.
+// The AC's own remote sends the frame once.
+void sendAc(AcItem item) {
+    acSendPending = false;
+    markSent(DEVICE_AC, item, AC_ITEM_NAMES[item]);
+    render();
+
+    uint16_t frame[gree::FRAME_LENGTH];
+    gree::encodeFrame(ac, frame);
+    IrSender.sendRaw(frame, gree::FRAME_LENGTH, CARRIER_KHZ);
+
+    gree::State sent = gree::normalized(ac);
+    Serial.printf("[AC] Sent %s: %s %s %d C, fan %s, swing %d, light %d, turbo %d\n", AC_ITEM_NAMES[item],
+                  sent.power ? "on" : "off", AC_MODE_NAMES[sent.mode], sent.temp, AC_FAN_NAMES[sent.fan], sent.swing,
+                  sent.light, sent.turbo);
+    sentAtMs = millis();
+}
+
+// ---------------------------------------------------------------------------
+// The AC's settings.
+// ---------------------------------------------------------------------------
+
+// The settings go to flash as 7 bytes in this order: power, mode,
+// temperature, fan, swing, light, turbo.
+const int AC_SAVED_LENGTH = 7;
+
+void saveAc() {
+    uint8_t saved[AC_SAVED_LENGTH] = {
+        ac.power, ac.mode, (uint8_t)ac.temp, ac.fan, ac.swing, ac.light, ac.turbo,
+    };
+    settings.putBytes("ac", saved, sizeof(saved));
+}
+
+// Reads the settings saved last. Anything out of range keeps the default.
+void loadAc() {
+    uint8_t saved[AC_SAVED_LENGTH];
+    if (settings.getBytes("ac", saved, sizeof(saved)) != sizeof(saved)) {
+        return;
+    }
+    if (saved[1] >= gree::MODE_COUNT || saved[2] < gree::MIN_TEMP || saved[2] > gree::MAX_TEMP ||
+        saved[3] >= gree::FAN_COUNT) {
+        return;
+    }
+    ac.power = saved[0];
+    ac.mode = saved[1];
+    ac.temp = saved[2];
+    ac.fan = saved[3];
+    ac.swing = saved[4];
+    ac.light = saved[5];
+    ac.turbo = saved[6];
+}
+
+// Handles a key on the AC screen. Returns true if holding the key down
+// repeats it.
+bool handleAcKey(uint8_t key) {
+    AcItem item = AC_POWER;
+    bool repeats = false;
+
+    if (key == KEY_ENTER) {
+        ac.power = !ac.power;
+        saveAc();
+        screenDirty = true;
+        sendAc(AC_POWER);
+        return false;
+    } else if (key == KEY_UP || key == KEY_DOWN) {
+        // Auto mode always uses 25 degrees, so the arrows do nothing there.
+        int temp = ac.temp + (key == KEY_UP ? 1 : -1);
+        if (ac.mode == gree::MODE_AUTO || temp < gree::MIN_TEMP || temp > gree::MAX_TEMP) {
+            return false;
+        }
+        ac.temp = temp;
+        item = key == KEY_UP ? AC_TEMP_UP : AC_TEMP_DOWN;
+        repeats = true;
+    } else if (key == 'm') {
+        ac.mode = (ac.mode + 1) % gree::MODE_COUNT;
+        item = AC_MODE;
+    } else if (key == 'f') {
+        if (ac.mode == gree::MODE_DRY) {
+            return false;  // dry mode always uses the low fan
+        }
+        ac.fan = (ac.fan + 1) % gree::FAN_COUNT;
+        item = AC_FAN;
+    } else if (key == 's') {
+        ac.swing = !ac.swing;
+        item = AC_SWING;
+    } else if (key == 'l') {
+        ac.light = !ac.light;
+        item = AC_LIGHT;
+    } else if (key == 't') {
+        ac.turbo = !ac.turbo;
+        item = AC_TURBO;
+    } else {
+        return false;
+    }
+
+    saveAc();
+    screenDirty = true;
+    if (ac.power) {
+        // Send after a short wait, so a run of keys sends one frame.
+        acSendPending = true;
+        acSendAtMs = millis() + AC_SEND_DELAY_MS;
+        acPendingItem = item;
+    }
+    return repeats;
+}
+
+// Tab opens the other device's screen. It opens on the same one after a
+// restart.
+void switchDevice() {
+    currentDevice = (Device)((currentDevice + 1) % DEVICE_COUNT);
+    settings.putUChar("device", currentDevice);
+    screenDirty = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -713,7 +1039,7 @@ bool handleWakeTimeKey(uint8_t key) {
     return false;
 }
 
-// Handles a key on the remote screen. Returns true if holding the key down
+// Handles a key on the heater screen. Returns true if holding the key down
 // repeats it.
 bool handleRemoteKey(uint8_t key) {
     if (key == KEY_WAKE_TIME) {
@@ -762,7 +1088,7 @@ void checkAlarm() {
 const int MAX_KEYS_DOWN = 8;
 const unsigned long REPEAT_DELAY_MS = 500;         // hold a key this long before it repeats
 const unsigned long REPEAT_EVERY_MS = 300;         // then a remote button repeats this often
-const unsigned long REPEAT_EVERY_EDIT_MS = 120;    // and the wake time moves this often
+const unsigned long REPEAT_EVERY_EDIT_MS = 120;    // and the wake time or AC temperature moves this often
 const int MAX_REPEATS = 40;                        // a key that reads as stuck stops repeating
 
 uint8_t keysDown[MAX_KEYS_DOWN];
@@ -786,7 +1112,20 @@ bool handleKey(uint8_t key) {
     if (settingWakeTime) {
         return handleWakeTimeKey(key);
     }
+    if (key == KEY_SWITCH_DEVICE) {
+        switchDevice();
+        return false;
+    }
+    if (currentDevice == DEVICE_AC) {
+        return handleAcKey(key);
+    }
     return handleRemoteKey(key);
+}
+
+// The wake time and the AC temperature move faster than a held remote
+// button repeats.
+bool fastRepeat() {
+    return settingWakeTime || currentDevice == DEVICE_AC;
 }
 
 void readKeyboard() {
@@ -827,7 +1166,7 @@ void readKeyboard() {
         lastKeyMs = millis();
         setScreenLight(LIGHT_FULL);
         repeating = handleKey(repeatKey) && ++repeatsDone < MAX_REPEATS;
-        repeatAtMs = millis() + (settingWakeTime ? REPEAT_EVERY_EDIT_MS : REPEAT_EVERY_MS);
+        repeatAtMs = millis() + (fastRepeat() ? REPEAT_EVERY_EDIT_MS : REPEAT_EVERY_MS);
     }
 
     keysDownCount = keysNowCount;
@@ -927,6 +1266,9 @@ void setup() {
     settings.begin("dreo", false);
     wakeMinutes = settings.getInt("wake", -1);
     rememberedWakeMinutes = settings.getInt("remembered", wakeMinutes >= 0 ? wakeMinutes : FIRST_WAKE_MINUTES);
+    loadAc();
+    uint8_t device = settings.getUChar("device", DEVICE_HEATER);
+    currentDevice = device < DEVICE_COUNT ? (Device)device : DEVICE_HEATER;
 
     // The Cardputer keeps reconnecting on its own if the Wi-Fi drops, and the
     // time server is asked again every hour.
@@ -948,10 +1290,15 @@ void loop() {
     updateScreenLight();
     pollStatus();
 
+    // A held arrow key keeps the frame waiting until the key comes up.
+    if (acSendPending && !repeating && (long)(millis() - acSendAtMs) >= 0) {
+        sendAc(acPendingItem);
+    }
+
     // Draw again when a lit button, a "Sent" message or the alarm's "sent"
     // note has run out.
-    if (sentButton != NO_BUTTON && millis() - sentAtMs >= SENT_NOTICE_MS) {
-        sentButton = NO_BUTTON;
+    if (sentItem != NO_ITEM && millis() - sentAtMs >= SENT_NOTICE_MS) {
+        sentItem = NO_ITEM;
     }
     if (drawnFlash != flashIsOn() || drawnSentNotice != sentNoticeIsOn() || drawnAlarmNotice != alarmNoticeIsOn()) {
         screenDirty = true;

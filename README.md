@@ -1,8 +1,13 @@
-# Dreo heater remote for the Cardputer ADV
+# Heater and AC remote for the Cardputer ADV
 
-Firmware for the M5Stack Cardputer ADV that sends the power code of a Dreo heater remote from the Cardputer's IR LED. Built for a Dreo Atom 316 (DR-HSH006), which has an IR remote and no Wi-Fi.
+Firmware for the M5Stack Cardputer ADV that sends IR remote codes from the Cardputer's IR LED to two devices:
 
-## The remote screen
+- a Dreo heater. It was built for a Dreo Atom 316 (DR-HSH006), which has an IR remote and no Wi-Fi.
+- a Daitsu air conditioner that uses the Gree protocol, the one with YK1F-style remotes.
+
+Tab switches between the heater screen and the AC screen. The top line has a tab for each, and the open one is light. The Cardputer opens on the screen used last.
+
+## The heater screen
 
 The top line shows the time, the Wi-Fi signal and the battery. Under it are the remote's seven buttons, each after its key:
 
@@ -23,11 +28,35 @@ Until the Cardputer has the time, the top line says "Joining Wi-Fi" or "Getting 
 
 The screen dims after 30 seconds without a key and turns off after 2 minutes. When the screen is off, the first key only turns it back on.
 
+## The AC screen
+
+An AC remote sends all of the AC's settings with every press. The Cardputer keeps the settings, shows them, and sends all of them with every change.
+
+| Key | Setting |
+|---|---|
+| Enter | POWER |
+| `;` (up arrow), `.` (down arrow) | Temperature, 16 to 30 °C |
+| `M` | MODE: auto, cool, dry, fan, heat |
+| `F` | FAN: auto, low, medium, high |
+| `S` | SWING on or off |
+| `L` | LIGHT on the indoor unit on or off |
+| `T` | TURBO on or off |
+
+The right side shows the temperature in large digits, colored by mode, with the mode and On or Off next to it. The digits are grey while the AC is off. SWING, LIGHT and TURBO are green while on and grey while off.
+
+POWER sends at once. Other keys change the screen at once and send 0.4 seconds after the last key, so pressing MODE three times sends one frame. A held arrow key sends when you let go. While the AC is off, changes are kept and go with the next POWER.
+
+Auto mode always uses 25 °C, so the arrow keys do nothing in it. Dry mode always uses the low fan, so `F` does nothing in it.
+
+The settings stay in flash through a restart. If someone uses the AC's own remote, the Cardputer doesn't know. Its next frame sets the AC back to what the Cardputer shows.
+
+The heater's wake alarm still goes while the AC screen is open. The top line then says "Heater POWER".
+
 ## Wake alarm
 
 The Cardputer sends POWER one hour before the wake time, every day. The heater's own TIMER button can't do this: on the Atom 316 it sets an auto-off timer and works only while the heater runs.
 
-The bottom line of the remote screen shows the wake time and when the heater turns on, like "Wake 07:30 heat 06:30". For 12 hours after the alarm goes, it shows "sent 06:30" in green in place of the heater time, and key presses don't replace it, so in the morning you can see that it went. "no clock" in red means the Cardputer doesn't have the time yet. The alarm can't go without it.
+The bottom line of the heater screen shows the wake time and when the heater turns on, like "Wake 07:30 heat 06:30". For 12 hours after the alarm goes, it shows "sent 06:30" in green in place of the heater time, and key presses don't replace it, so in the morning you can see that it went. "no clock" in red means the Cardputer doesn't have the time yet. The alarm can't go without it.
 
 Press `A` to open the wake time screen. It starts on the current wake time, on the one saved last if the alarm is off, or on 07:00 the first time. A box marks the hours or the minutes.
 
@@ -71,6 +100,12 @@ For the alarm to work:
 | Lights off | `0xD90` |
 
 These were captured from another Dreo heater. POWER works on an Atom 316 (tested 2026-11-30); the other buttons have not been tested on one yet.
+
+### The AC frame
+
+`src/gree_ac.h` builds the AC frame. It is a port of `encoder.py` from [abgagu/hass-daitsu-ir](https://github.com/abgagu/hass-daitsu-ir) (MIT license), without the timers. The state is 8 bytes on a 38 kHz carrier: a 9000 µs on, 4500 µs off header, then 4 bytes, a 3-bit connector, a 20 ms gap and 4 more bytes. Each bit is 610 µs on, then 610 µs off for a 0 or 1665 µs off for a 1. The high half of the last byte is a checksum.
+
+On a computer, the port gives the same bytes and timings as `encoder.py` for all 960 combinations of power, mode, temperature (16, 24 and 30), fan, swing, light and turbo. Nobody has tried it on a Daitsu AC yet.
 
 ## Build
 
