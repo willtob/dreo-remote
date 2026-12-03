@@ -7,6 +7,8 @@ Firmware for the M5Stack Cardputer ADV that sends IR remote codes from the Cardp
 
 Tab switches between the heater screen and the AC screen. The top line has a tab for each, and the open one is light. The Cardputer opens on the screen used last.
 
+A phone on the same Wi-Fi can control both devices and the wake alarm at `http://dreoremote.local/`. See [The phone page](#the-phone-page).
+
 ## The heater screen
 
 The top line shows the time, the Wi-Fi signal and the battery. Under it are the remote's seven buttons, each after its key:
@@ -20,13 +22,16 @@ The top line shows the time, the Wi-Fi signal and the battery. Under it are the 
 | `T` | TIMER |
 | `S` | MUTE |
 | `L` | LIGHTS (turns the lights off) |
-| `A` | Open the wake time screen |
+| `A` | Open the alarm list |
+| `W` | Show the Cardputer's IP address for 6 seconds, for the phone page |
 
 A key sends its button once per press. The button turns white on the screen, and the top line says which button went, like "Sent MODE", for 2 seconds. Hold the TEMP + or TEMP − key for half a second and it sends again about 3 times a second. The other keys don't repeat. Shift and Fn change nothing.
 
 Until the Cardputer has the time, the top line says "Joining Wi-Fi" or "Getting time". A red line through the Wi-Fi bars means there is no Wi-Fi. The clock keeps running without it.
 
 The screen dims after 30 seconds without a key and turns off after 2 minutes. When the screen is off, the first key only turns it back on.
+
+The `-` key makes the screen darker and the `=` key, the one with `+` printed on it, makes it brighter. They work on every screen and repeat while held. There are 8 levels, and the top line shows the level, like "Brightness 6 of 8". The dim light after 30 seconds follows the level you pick. The level stays in flash through a restart.
 
 ## The AC screen
 
@@ -54,23 +59,54 @@ The heater's wake alarm still goes while the AC screen is open. The top line the
 
 ## Wake alarm
 
-The Cardputer sends POWER one hour before the wake time, every day. The heater's own TIMER button can't do this: on the Atom 316 it sets an auto-off timer and works only while the heater runs.
+The alarm has four wake times:
 
-The bottom line of the heater screen shows the wake time and when the heater turns on, like "Wake 07:30 heat 06:30". For 12 hours after the alarm goes, it shows "sent 06:30" in green in place of the heater time, and key presses don't replace it, so in the morning you can see that it went. "no clock" in red means the Cardputer doesn't have the time yet. The alarm can't go without it.
+| Key | Wake time | Heater on |
+|---|---|---|
+| `1` | School, 06:00 | 05:00 |
+| `2` | Late, 08:00 | 07:00 |
+| `3` | Weekend, 09:00 | 08:00 |
+| `4` | Custom, any time you set | one hour before |
 
-Press `A` to open the wake time screen. It starts on the current wake time, on the one saved last if the alarm is off, or on 07:00 the first time. A box marks the hours or the minutes.
+Each evening you pick one for the next morning, and the Cardputer sends POWER one hour before it. The heater's own TIMER button can't do this: on the Atom 316 it sets an auto-off timer and works only while the heater runs.
 
-| Key | On the wake time screen |
+After the alarm goes, nothing is picked. A morning without a pick has no alarm, so pick one every evening. The pick goes off at the next heater time, so a pick made after midnight still goes off that morning.
+
+Press `A` to open the alarm list. It shows the four wake times in two rows of two. It boxes the wake time picked, or, with nothing picked, Weekend if the next morning is a Saturday or Sunday and School if not.
+
+| Key | On the alarm list |
+|---|---|
+| `1`, `2`, `3` | Pick School, Late or Weekend and close |
+| `4` | Set the Custom time. Enter on the time screen picks it. |
+| `0` | No alarm, and close |
+| Arrow keys `;` `.` `,` `/` | Move the box |
+| Enter | Pick the boxed wake time and close. On Custom it asks for the time first. |
+| `E` | Change the boxed wake time without picking it |
+| `T` | Open the timer |
+| `` ` `` (Esc, the top-left key) or `A` | Close without a change |
+
+"picked" in green marks the wake time picked. So `A`, `1` picks School, `A`, `4`, `0715`, Enter picks 07:15, and `A`, `0` turns the alarm off.
+
+The bottom line of the heater screen shows the pick and when the heater turns on, like "School 06:00 heat 05:00". With nothing picked it says "No alarm set" in amber. For 12 hours after the alarm goes it also shows "sent 05:00" in green, so in the morning you can see that it went. "no clock" in red means the Cardputer doesn't have the time yet. The alarm can't go without it.
+
+`E` opens the time screen on the boxed wake time. A box marks the hours or the minutes.
+
+| Key | On the time screen |
 |---|---|
 | `;` (up arrow), `.` (down arrow) | Change the hours by 1, or the minutes to the next multiple of 5. Hold the key to keep going. |
 | `,` (left arrow), `/` (right arrow) | Move the box between the hours and the minutes |
 | `0` to `9` | Type the time. `0730` and `730` both give 07:30. |
 | Del | Move the box back to the hours |
-| `A` | Turn the alarm off or on. The time stays. |
-| Enter | Save and close |
-| `` ` `` (Esc, the top-left key) | Close without a change |
+| Enter | Save. After `E` it goes back to the list. For Custom and the timer it also picks and closes. |
+| `` ` `` (Esc) | Go back to the list without a change |
 
-The screen shows "Heater on at 06:30" under the time, or "Alarm off". Nothing changes until Enter. To turn the alarm off, press `A`, `A`, Enter. To turn it on again with the same time, press `A`, Enter. The wake time stays in flash through a restart. If the screen turns itself off while the wake time screen is open, the screen closes without a change.
+### Timer
+
+The timer sends POWER after a number of hours and minutes, like "heater on in 2 hours 30 minutes". Press `A`, then `T`. The time screen opens on the length used last, with "Heater on at 23:45" under it. Set the hours and minutes the same way as a wake time and press Enter to start it.
+
+The timer takes the place of the alarm, because only one can be picked at a time. Starting a timer drops the wake time picked, and picking a wake time stops the timer. The bottom line shows "Timer 23:45 in 2:30", and the time left goes down each minute. The timer needs the clock, so it doesn't start while the top line says "Joining Wi-Fi" or "Getting time". It can run up to 23 hours 59 minutes.
+
+The wake times, the pick and a running timer stay in flash through a restart. If the Cardputer was off when the alarm or timer was due, it still goes up to 15 minutes late, and later than that it is dropped. If the screen turns itself off while the alarm list or the time screen is open, the screen closes without a change.
 
 The Cardputer joins your Wi-Fi to get the time, so it needs `src/config.h`:
 
@@ -84,6 +120,29 @@ For the alarm to work:
 
 - The heater has to be off when the alarm goes. POWER toggles the heater, so a heater left on gets turned off.
 - The Cardputer stays on USB power overnight, with the IR LED pointing at the heater. Its screen turns off after 2 minutes, and the alarm still goes.
+
+## The phone page
+
+The Cardputer serves a page at `http://dreoremote.local/`. Open it on a phone on the same Wi-Fi. It has the heater's seven buttons, the AC's settings and the wake alarm, with a time box and a Pick button for each wake time, and hours and minutes boxes for the timer. It checks the Cardputer every 3 seconds, so changes made on the keyboard show up on the phone. In Safari, Share and then Add to Home Screen makes it open like an app.
+
+If the phone can't open `dreoremote.local`, which happens on some Android phones, press `W` on the Cardputer and open the IP address it shows, like `http://192.168.1.40/`. Your router may give the Cardputer a new address after a while. A DHCP reservation for it on the router keeps the address fixed.
+
+The page works only on your home Wi-Fi, because the Cardputer has to be in the room to send IR anyway. POWER on the heater toggles it, and the Cardputer can't see whether the heater is on, so press POWER from the phone only when you know what state the heater is in. The AC doesn't have this problem, because each AC frame says on or off.
+
+Anyone on the Wi-Fi can use the page. To ask for a PIN, define `WEB_PIN` in `src/config.h`, as `src/config.example.h` shows.
+
+The page calls these URLs, and Apple Shortcuts can call them too with "Get contents of URL", for example "Hey Siri, AC on". Each one takes GET or POST and answers with the whole state as JSON.
+
+| URL | Does |
+|---|---|
+| `/api/state` | Nothing, only answers |
+| `/api/heater?button=power` | Sends a heater button: `power`, `temp_up`, `temp_down`, `mode`, `timer`, `mute` or `lights` |
+| `/api/ac?power=1&mode=1&temp=22` | Changes any of `power`, `mode`, `temp`, `fan`, `swing`, `light` and `turbo` |
+| `/api/alarm?preset=0` | Picks a wake time: `0` School, `1` Late, `2` Weekend, `3` Custom, `-1` no alarm |
+| `/api/wake?preset=3&time=06:15` | Changes a wake time |
+| `/api/timer?minutes=150` | Starts the timer: heater POWER in 2 hours 30 minutes |
+
+AC modes are `0` auto, `1` cool, `2` dry, `3` fan and `4` heat. Fans are `0` auto, `1` low, `2` medium and `3` high. With a PIN, add `&pin=1234` to every URL but `/api/state`.
 
 ## The codes
 
@@ -99,13 +158,13 @@ For the alarm to work:
 | Mute | `0xDA0` |
 | Lights off | `0xD90` |
 
-These were captured from another Dreo heater. POWER works on an Atom 316 (tested 2026-11-30); the other buttons have not been tested on one yet.
+These were captured from another Dreo heater. All seven work on an Atom 316 (tested 2026-12-02).
 
 ### The AC frame
 
 `src/gree_ac.h` builds the AC frame. It is a port of `encoder.py` from [abgagu/hass-daitsu-ir](https://github.com/abgagu/hass-daitsu-ir) (MIT license), without the timers. The state is 8 bytes on a 38 kHz carrier: a 9000 µs on, 4500 µs off header, then 4 bytes, a 3-bit connector, a 20 ms gap and 4 more bytes. Each bit is 610 µs on, then 610 µs off for a 0 or 1665 µs off for a 1. The high half of the last byte is a checksum.
 
-On a computer, the port gives the same bytes and timings as `encoder.py` for all 960 combinations of power, mode, temperature (16, 24 and 30), fan, swing, light and turbo. Nobody has tried it on a Daitsu AC yet.
+On a computer, the port gives the same bytes and timings as `encoder.py` for all 960 combinations of power, mode, temperature (16, 24 and 30), fan, swing, light and turbo. The main settings work on a Daitsu AC (tested 2026-12-02).
 
 ## Build
 
