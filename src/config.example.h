@@ -11,3 +11,8 @@ const char* WIFI_PASSWORD = "your-password";
 // time (Madrid, Paris, Berlin). Other zones are listed at
 // https://github.com/nayarsystems/posix_tz_db/blob/master/zones.csv
 const char* TIME_ZONE = "CET-1CEST,M3.5.0,M10.5.0/3";
+
+// The phone page at http://dreoremote.local/ works for anyone on this Wi-Fi.
+// To ask for a PIN, take out the two slashes. The page asks for the PIN once
+// and remembers it.
+// #define WEB_PIN "1234"

@@ -14,23 +14,41 @@
 //   t           TIMER
 //   s           MUTE
 //   l           LIGHTS (turns the heater's lights off)
-//   a           open the wake time screen
+//   a           open the alarm list
+//   w           show the Cardputer's IP address, for the phone page
+//   - and +     make the screen darker or brighter, on every screen
 //
 // A key sends that button's code from the Cardputer's IR LED (GPIO 44), the
 // same signal the heater's own remote sends.
 //
-// The wake alarm: the Cardputer sends POWER one hour before the wake time,
-// every day. It joins the Wi-Fi in src/config.h to get the time. POWER
-// toggles the heater, so the heater has to be off when the alarm goes.
+// The wake alarm has four wake times: School, Late, Weekend and Custom. Each
+// evening you pick one for the next morning, and the Cardputer sends POWER
+// one hour before it. After it goes, nothing is picked, so a morning without
+// a pick has no alarm. In place of a wake time, the timer sends POWER after
+// a number of hours and minutes. The Cardputer joins the Wi-Fi in
+// src/config.h to get the time. POWER toggles the heater, so the heater has
+// to be off when the alarm goes.
 //
-// The wake time screen has these keys:
+// The alarm list has these keys:
+//
+//   1, 2, 3              pick School, Late or Weekend and close
+//   4                    set the Custom time, then Enter picks it
+//   0                    no alarm, and close
+//   arrow keys           move the box, and Enter picks the boxed one
+//   e                    change the boxed wake time
+//   t                    open the timer
+//   ` or a               close without a change
+//
+// The time screen changes a wake time or the timer's length:
 //
 //   ; (up), . (down)     change the hours or the minutes
 //   , (left), / (right)  move between the hours and the minutes
 //   0 to 9               type the time
-//   a                    turn the alarm off or on
-//   Enter                save
-//   `                    close without saving
+//   Enter                save, or pick Custom, or start the timer
+//   `                    go back without saving
+//
+// A phone on the same Wi-Fi can do all of this at http://dreoremote.local/.
+// See "The phone page" below.
 //
 // The screen dims after 30 seconds without a key and turns off after
 // 2 minutes. The next key only turns it back on. The alarm still goes while
@@ -62,10 +80,13 @@
 #include <M5Cardputer.h>
 #include <IRremote.hpp>
 #include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
 #include <Preferences.h>
 #include <time.h>
 
 #include "gree_ac.h"
+#include "web_page.h"
 
 #if __has_include("config.h")
 #include "config.h"
@@ -154,20 +175,26 @@ struct RemoteButton {
     uint8_t key;            // the key that sends it
     const uint16_t* frame;  // the signal
     bool repeats;           // holding the key down sends it again
+    const char* urlName;    // in the phone page's URLs
 };
 
 const RemoteButton BUTTONS[BUTTON_COUNT] = {
-    {"POWER", KEY_ENTER, POWER_FRAME, false},
-    {"TEMP +", ';', TEMP_UP_FRAME, true},
-    {"TEMP -", '.', TEMP_DOWN_FRAME, true},
-    {"MODE", 'm', MODE_FRAME, false},
-    {"TIMER", 't', TIMER_FRAME, false},
-    {"MUTE", 's', MUTE_FRAME, false},
-    {"LIGHTS", 'l', LIGHTS_FRAME, false},
+    {"POWER", KEY_ENTER, POWER_FRAME, false, "power"},
+    {"TEMP +", ';', TEMP_UP_FRAME, true, "temp_up"},
+    {"TEMP -", '.', TEMP_DOWN_FRAME, true, "temp_down"},
+    {"MODE", 'm', MODE_FRAME, false, "mode"},
+    {"TIMER", 't', TIMER_FRAME, false, "timer"},
+    {"MUTE", 's', MUTE_FRAME, false, "mute"},
+    {"LIGHTS", 'l', LIGHTS_FRAME, false, "lights"},
 };
 
 // The other keys.
-const uint8_t KEY_WAKE_TIME = 'a';  // opens the wake time screen, and turns the alarm off or on there
+const uint8_t KEY_ALARM = 'a';      // opens the alarm list, and closes it again
+const uint8_t KEY_EDIT = 'e';       // on the alarm list, changes the boxed wake time
+const uint8_t KEY_TIMER = 't';      // on the alarm list, opens the timer
+const uint8_t KEY_ADDRESS = 'w';    // shows the IP address for the phone page
+const uint8_t KEY_DIMMER = '-';     // makes the screen darker
+const uint8_t KEY_BRIGHTER = '=';   // makes the screen brighter. The key has + printed on it.
 const uint8_t KEY_UP = ';';         // the four keys with arrows printed on them
 const uint8_t KEY_DOWN = '.';
 const uint8_t KEY_LEFT = ',';
@@ -217,16 +244,42 @@ AcItem acPendingItem = AC_POWER;
 
 const int HEAT_LEAD_MINUTES = 60;  // POWER goes this long before the wake time
 const int MINUTES_PER_DAY = 24 * 60;
-const int FIRST_WAKE_MINUTES = 7 * 60;  // the wake time screen shows 07:00 the first time
+
+// The four wake times. Each evening one of them is picked for the next
+// morning. Custom is for a one-off time, so picking it asks for the time
+// first. They are kept in flash as "wake0" to "wake3".
+enum PresetId { PRESET_SCHOOL, PRESET_LATE, PRESET_WEEKEND, PRESET_CUSTOM, PRESET_COUNT, NO_PRESET = -1 };
+const char* const PRESET_NAMES[PRESET_COUNT] = {"School", "Late", "Weekend", "Custom"};
+const int DEFAULT_WAKE_MINUTES[PRESET_COUNT] = {6 * 60, 8 * 60, 9 * 60, 7 * 60};
+int presetWake[PRESET_COUNT] = {6 * 60, 8 * 60, 9 * 60, 7 * 60};  // minutes after midnight
+
+// In place of a wake time, the timer sends POWER a number of hours and
+// minutes from when it starts. It is picked like a wake time, so a timer
+// replaces the alarm and the alarm replaces a timer.
+const int ARMED_TIMER = PRESET_COUNT;
+const int DEFAULT_TIMER_MINUTES = 60;
+int timerMinutes = DEFAULT_TIMER_MINUTES;  // the length used last, kept in flash as "timerMin"
+
+// What is picked, a PresetId or ARMED_TIMER, and when it sends POWER. For a
+// wake time, the moment is 0 until the clock is set. Both are kept in flash
+// as "armed" and "armedAt", so a restart keeps the pick.
+int armedPreset = NO_PRESET;
+time_t armedAt = 0;
+
+const char* armedName() {
+    return armedPreset == ARMED_TIMER ? "Timer" : PRESET_NAMES[armedPreset];
+}
+
+// After a restart, the alarm still goes if it is up to 15 minutes late.
+// Later than that it is dropped, because the heater would come on long after
+// the wake time.
+const long LATE_LIMIT_SECONDS = 15L * 60;
 
 // After the alarm goes, the screen says so for this long. That covers the
-// morning. In the evening the screen shows the next heater time again.
+// morning.
 const long ALARM_NOTICE_SECONDS = 12L * 60 * 60;
 
-Preferences settings;   // the wake time is kept in flash, under "dreo"
-int wakeMinutes = -1;   // minutes after midnight, or -1 for no alarm
-int rememberedWakeMinutes = FIRST_WAKE_MINUTES;  // the wake time saved last, kept while the alarm is off
-int lastAlarmDay = -1;  // day of the year the alarm last went, so it goes once
+Preferences settings;       // everything in flash is kept under "dreo"
 int lastAlarmMinutes = -1;  // when the alarm last sent POWER, or -1 if it hasn't
 time_t lastAlarmAt = 0;     // the same moment as a clock time
 
@@ -250,6 +303,35 @@ TimeText formatMinutes(int minutes) {
 // reaches a time server. Any time after 2023 means it has.
 bool clockIsSet() {
     return time(nullptr) > 1700000000;
+}
+
+// The minute of the day of a clock time, like 390 for 06:30.
+int localMinutes(time_t moment) {
+    struct tm local;
+    localtime_r(&moment, &local);
+    return local.tm_hour * 60 + local.tm_min;
+}
+
+// The next time the clock reads this minute of the day, today or tomorrow.
+// mktime() takes care of a day when summer time starts or ends.
+time_t nextTimeOfDay(int minutes) {
+    time_t now = time(nullptr);
+    struct tm when;
+    localtime_r(&now, &when);
+    when.tm_hour = minutes / 60;
+    when.tm_min = minutes % 60;
+    when.tm_sec = 0;
+    when.tm_isdst = -1;
+    time_t at = mktime(&when);
+    if (at <= now) {
+        when.tm_mday += 1;
+        when.tm_hour = minutes / 60;
+        when.tm_min = minutes % 60;
+        when.tm_sec = 0;
+        when.tm_isdst = -1;
+        at = mktime(&when);
+    }
+    return at;
 }
 
 // True for 12 hours after the alarm sent POWER.
@@ -291,14 +373,33 @@ bool sentNoticeIsOn() {
     return sentItem != NO_ITEM && millis() - sentAtMs < SENT_NOTICE_MS;
 }
 
-// The wake time screen. It edits a copy of the wake time, and Enter saves
-// the copy.
+// A short message in the status bar, like the IP address after the W key.
+const unsigned long ADDRESS_NOTICE_MS = 6000;
+char infoText[32] = "";
+unsigned long infoUntilMs = 0;
+
+bool infoIsOn() {
+    return infoText[0] != '\0' && (long)(infoUntilMs - millis()) > 0;
+}
+
+// The alarm screens. The list shows the four wake times. The time screen
+// edits a copy of a wake time or of the timer's length, and Enter saves the
+// copy.
+enum AlarmScreen { ALARM_SCREEN_CLOSED, ALARM_SCREEN_LIST, ALARM_SCREEN_TIME };
 enum Field { FIELD_HOURS, FIELD_MINUTES };
 
-bool settingWakeTime = false;
+// What the time screen edits, and what Enter does with it.
+enum EditTarget {
+    EDIT_WAKE,           // save the wake time and go back to the list
+    EDIT_WAKE_AND_PICK,  // save the wake time, pick it and close. Picking Custom does this.
+    EDIT_TIMER,          // start the timer and close
+};
+
+AlarmScreen alarmScreen = ALARM_SCREEN_CLOSED;
+int selectedPreset = PRESET_SCHOOL;  // the boxed wake time on the list, and the one being edited
+EditTarget editTarget = EDIT_WAKE;
 int editHours = 0;
 int editMinutes = 0;
-bool editAlarmOn = true;        // when false, Enter turns the alarm off and keeps the time for later
 Field editField = FIELD_HOURS;  // the part the up and down keys change
 int digitsTyped = 0;            // digits typed into that part so far, 0 or 1
 const int MINUTE_STEP = 5;      // up and down move the minutes this far
@@ -310,7 +411,7 @@ const int MINUTE_STEP = 5;      // up and down move the minutes this far
 //   [Enter] POWER          [M] MODE              the buttons, each after its key
 //   [up] [down] TEMP       [T] TIMER
 //   [S] MUTE               [L] LIGHTS
-//   [A] Wake 07:30              heat 06:30       the wake alarm
+//   [A] School 06:00            heat 05:00       the wake alarm picked
 //
 // Every screen is drawn into a canvas in memory and copied to the display in
 // one go, so the display never shows a half-drawn screen.
@@ -356,6 +457,7 @@ const lgfx::IFont* const FONT_PLAIN = &fonts::FreeSans9pt7b;
 const lgfx::IFont* const FONT_SMALL = &fonts::DejaVu12;
 const lgfx::IFont* const FONT_TINY = &fonts::DejaVu9;
 const lgfx::IFont* const FONT_TIME = &fonts::FreeSansBold24pt7b;  // digits 34 pixels tall
+const lgfx::IFont* const FONT_MEDIUM = &fonts::FreeSansBold12pt7b;  // digits 17 pixels tall
 
 M5Canvas canvas;
 lgfx::LovyanGFX* gfx = &canvas;  // setup() points this at the display if the canvas doesn't fit in memory
@@ -365,6 +467,7 @@ bool screenDirty = true;         // the screen needs drawing again
 bool drawnFlash = false;
 bool drawnSentNotice = false;
 bool drawnAlarmNotice = false;
+bool drawnInfo = false;
 
 // True while this item's cell is lit for a send.
 bool itemIsLit(Device device, int item) {
@@ -459,8 +562,16 @@ void drawStatusBar() {
             snprintf(message, sizeof(message), "%s %s", DEVICE_NAMES[sentDevice], sentName);
         }
         drawText(message, 62, 16, FONT_PLAIN, COLOR_GOOD);
-    } else if (settingWakeTime) {
-        drawText("Wake time", 62, 16, FONT_PLAIN, COLOR_ALARM);
+    } else if (drawnInfo) {
+        drawText(infoText, 62, 16, FONT_PLAIN, COLOR_TEXT);
+    } else if (alarmScreen == ALARM_SCREEN_LIST) {
+        drawText("Pick an alarm", 62, 16, FONT_PLAIN, COLOR_ALARM);
+    } else if (alarmScreen == ALARM_SCREEN_TIME && editTarget == EDIT_TIMER) {
+        drawText("Heater on in", 62, 16, FONT_PLAIN, COLOR_ALARM);
+    } else if (alarmScreen == ALARM_SCREEN_TIME) {
+        char message[24];
+        snprintf(message, sizeof(message), "%s time", PRESET_NAMES[selectedPreset]);
+        drawText(message, 62, 16, FONT_PLAIN, COLOR_ALARM);
     } else if (clockMinutes < 0) {
         drawText(wifiBars > 0 ? "Getting time" : "Joining Wi-Fi", 62, 16, FONT_PLAIN, COLOR_ALARM);
     } else {
@@ -534,8 +645,10 @@ void drawTempCell(int column, int row) {
     drawText("TEMP", x + 3 + upWidth + 3 + downWidth + 6, y + 19, FONT_BOLD, lit ? COLOR_DARK : COLOR_TEXT);
 }
 
-// The bottom line has the wake time on the left. On the right it shows when
-// the heater turns on, or when the alarm sent POWER.
+// The bottom line has the wake time picked for the next morning on the left.
+// On the right it shows when the heater turns on. With nothing picked, it
+// says so in amber, and for 12 hours after the alarm it shows when the alarm
+// sent POWER.
 void drawAlarmStrip() {
     const int x = 3;
     const int y = ALARM_Y;
@@ -545,25 +658,41 @@ void drawAlarmStrip() {
     gfx->fillRoundRect(x, y, SCREEN_W - 6, ALARM_H, 5, COLOR_BAR);
     int textX = x + 3 + drawKey(x + 3, y + 2, "A") + 6;
 
-    if (wakeMinutes < 0) {
-        drawText("No wake time", textX, baseline, FONT_PLAIN, COLOR_QUIET);
+    char detail[24];
+    if (armedPreset < 0) {
+        drawText("No alarm set", textX, baseline, FONT_PLAIN, COLOR_ALARM);
+        if (drawnAlarmNotice) {
+            snprintf(detail, sizeof(detail), "sent %s", formatMinutes(lastAlarmMinutes).text);
+            drawText(detail, right, baseline, FONT_SMALL, COLOR_GOOD, lgfx::textdatum_t::baseline_right);
+        }
         return;
     }
 
-    drawText("Wake", textX, baseline, FONT_PLAIN, COLOR_QUIET);
-    textX += textWidth("Wake ", FONT_PLAIN);
-    drawText(formatMinutes(wakeMinutes).text, textX, baseline, FONT_BOLD, COLOR_ALARM);
+    const char* name = armedName();
+    drawText(name, textX, baseline, FONT_PLAIN, COLOR_QUIET);
+    textX += textWidth(name, FONT_PLAIN) + 5;
 
-    char detail[24];
+    // A timer shows when the heater turns on and how long until then, like
+    // "Timer 23:45 in 2:30".
+    if (armedPreset == ARMED_TIMER) {
+        drawText(formatMinutes(localMinutes(armedAt)).text, textX, baseline, FONT_BOLD, COLOR_ALARM);
+        long left = (long)(armedAt - time(nullptr) + 59) / 60;  // whole minutes, rounded up
+        if (left < 0) {
+            left = 0;
+        }
+        snprintf(detail, sizeof(detail), "in %ld:%02ld", left / 60, left % 60);
+        drawText(detail, right, baseline, FONT_SMALL, COLOR_TEXT, lgfx::textdatum_t::baseline_right);
+        return;
+    }
+
+    drawText(formatMinutes(presetWake[armedPreset]).text, textX, baseline, FONT_BOLD, COLOR_ALARM);
+
     if (clockMinutes < 0) {
         // Without the time the alarm can't go.
-        drawText("no clock", right, baseline, FONT_PLAIN, COLOR_BAD, lgfx::textdatum_t::baseline_right);
-    } else if (drawnAlarmNotice) {
-        snprintf(detail, sizeof(detail), "sent %s", formatMinutes(lastAlarmMinutes).text);
-        drawText(detail, right, baseline, FONT_PLAIN, COLOR_GOOD, lgfx::textdatum_t::baseline_right);
+        drawText("no clock", right, baseline, FONT_SMALL, COLOR_BAD, lgfx::textdatum_t::baseline_right);
     } else {
-        snprintf(detail, sizeof(detail), "heat %s", formatMinutes(heaterOnMinutes(wakeMinutes)).text);
-        drawText(detail, right, baseline, FONT_PLAIN, COLOR_TEXT, lgfx::textdatum_t::baseline_right);
+        snprintf(detail, sizeof(detail), "heat %s", formatMinutes(heaterOnMinutes(presetWake[armedPreset])).text);
+        drawText(detail, right, baseline, FONT_SMALL, COLOR_TEXT, lgfx::textdatum_t::baseline_right);
     }
 }
 
@@ -704,8 +833,8 @@ void drawWakeTimeScreen() {
     int boxX = (editField == FIELD_HOURS ? hoursX : minutesX) - 5;
     int boxMiddle = boxX + (fieldWidth + 10) / 2;
 
-    uint16_t accent = editAlarmOn ? COLOR_ALARM : COLOR_QUIET;
-    uint16_t digits = editAlarmOn ? COLOR_TEXT : COLOR_QUIET;
+    const uint16_t accent = COLOR_ALARM;
+    const uint16_t digits = COLOR_TEXT;
 
     // The box, with an arrow above and below it for the up and down keys,
     // and an arrow at each side of the time for the left and right keys.
@@ -716,52 +845,130 @@ void drawWakeTimeScreen() {
     gfx->fillTriangle(212, baseline - 17, 205, baseline - 23, 205, baseline - 11, COLOR_CELL);
 
     drawText(hours, hoursX, baseline, FONT_TIME, editField == FIELD_HOURS ? COLOR_DARK : digits);
-    drawText(":", centerX + 1, baseline, FONT_TIME, digits, lgfx::textdatum_t::baseline_center);
     drawText(minutes, minutesX, baseline, FONT_TIME, editField == FIELD_MINUTES ? COLOR_DARK : digits);
 
-    if (editAlarmOn) {
-        char detail[32];
-        int heaterOn = heaterOnMinutes(editHours * 60 + editMinutes);
-        snprintf(detail, sizeof(detail), "Heater on at %s", formatMinutes(heaterOn).text);
-        drawText(detail, centerX, 105, FONT_PLAIN, COLOR_ALARM, lgfx::textdatum_t::baseline_center);
+    // A wake time is a clock time, like 06:30. The timer is a length, like
+    // 2 h 30, and the line under it says when the heater turns on.
+    char detail[32];
+    uint16_t detailColor = COLOR_ALARM;
+    int total = editHours * 60 + editMinutes;
+    if (editTarget == EDIT_TIMER) {
+        drawText("h", centerX, baseline, FONT_PLAIN, digits, lgfx::textdatum_t::baseline_center);
+        if (total == 0) {
+            snprintf(detail, sizeof(detail), "Set the hours or minutes");
+            detailColor = COLOR_QUIET;
+        } else if (!clockIsSet()) {
+            snprintf(detail, sizeof(detail), "Needs the clock");
+            detailColor = COLOR_BAD;
+        } else {
+            snprintf(detail, sizeof(detail), "Heater on at %s", formatMinutes(localMinutes(time(nullptr) + total * 60L)).text);
+        }
     } else {
-        drawText("Alarm off", centerX, 105, FONT_PLAIN, COLOR_BAD, lgfx::textdatum_t::baseline_center);
+        drawText(":", centerX + 1, baseline, FONT_TIME, digits, lgfx::textdatum_t::baseline_center);
+        snprintf(detail, sizeof(detail), "Heater on at %s", formatMinutes(heaterOnMinutes(total)).text);
+    }
+    drawText(detail, centerX, 105, FONT_PLAIN, detailColor, lgfx::textdatum_t::baseline_center);
+
+    const char* enterAction = "Save";
+    if (editTarget == EDIT_WAKE_AND_PICK) {
+        enterAction = "Pick";
+    } else if (editTarget == EDIT_TIMER) {
+        enterAction = "Start";
+    }
+    int x = 6;
+    x = drawLegend(x, 113, "", SYMBOL_ENTER, enterAction);
+    drawLegend(x, 113, "Esc", SYMBOL_NONE, "Back");
+}
+
+// The alarm list has a cell for each wake time in two rows of two, with its
+// number key, its name and the time. The box marks the cell Enter picks, and
+// "picked" marks the one picked for the next morning.
+const int LIST_ROW_Y[] = {23, 66};
+const int LIST_CELL_H = 40;
+
+void drawAlarmListScreen() {
+    for (int preset = 0; preset < PRESET_COUNT; preset++) {
+        int x = COLUMN_X[preset % 2];
+        int y = LIST_ROW_Y[preset / 2];
+        bool boxed = preset == selectedPreset;
+        uint16_t ink = boxed ? COLOR_DARK : COLOR_TEXT;
+        gfx->fillRoundRect(x, y, CELL_W, LIST_CELL_H, 5, boxed ? COLOR_ALARM : COLOR_CELL);
+
+        char key[2] = {(char)('1' + preset), '\0'};
+        int keyWidth = drawKey(x + 3, y + 3, key);
+        drawText(PRESET_NAMES[preset], x + 3 + keyWidth + 6, y + 19, FONT_BOLD, ink);
+        drawText(formatMinutes(presetWake[preset]).text, x + 6, y + 37, FONT_MEDIUM, ink);
+        if (preset == armedPreset) {
+            drawText("picked", x + CELL_W - 6, y + 35, FONT_SMALL, boxed ? COLOR_DARK : COLOR_GOOD,
+                     lgfx::textdatum_t::baseline_right);
+        }
     }
 
-    int x = 6;
-    x = drawLegend(x, 113, "", SYMBOL_ENTER, "Save");
-    x = drawLegend(x, 113, "Esc", SYMBOL_NONE, "Cancel");
-    drawLegend(x, 113, "A", SYMBOL_NONE, editAlarmOn ? "Off" : "On");
+    int legendX = 6;
+    legendX = drawLegend(legendX, 113, "0", SYMBOL_NONE, "None");
+    legendX = drawLegend(legendX, 113, "E", SYMBOL_NONE, "Edit");
+    drawLegend(legendX, 113, "T", SYMBOL_NONE, "Timer");
 }
 
 // ---------------------------------------------------------------------------
 // The screen's light. It dims after 30 seconds without a key and turns off
-// after 2 minutes, so the Cardputer can sit by the bed all night.
+// after 2 minutes, so the Cardputer can sit by the bed all night. The - and
+// + keys pick one of 8 brightness levels, and the dim light follows it.
 // ---------------------------------------------------------------------------
 
 enum ScreenLight { LIGHT_FULL, LIGHT_DIM, LIGHT_OFF };
 
-const uint8_t BRIGHTNESS_FULL = 128;  // out of 255
-const uint8_t BRIGHTNESS_DIM = 48;    // still readable, because keys act on a dim screen
+const uint8_t BRIGHTNESS_LEVELS[] = {16, 32, 48, 64, 96, 128, 176, 255};  // out of 255
+const int BRIGHTNESS_LEVEL_COUNT = sizeof(BRIGHTNESS_LEVELS) / sizeof(BRIGHTNESS_LEVELS[0]);
+const int DEFAULT_BRIGHTNESS_LEVEL = 5;  // 128
+const uint8_t LOWEST_DIM = 8;            // still readable, because keys act on a dim screen
+const unsigned long BRIGHTNESS_NOTICE_MS = 1500;
 const unsigned long DIM_AFTER_MS = 30UL * 1000;
 const unsigned long OFF_AFTER_MS = 120UL * 1000;
 
 ScreenLight screenLight = LIGHT_FULL;
+int brightnessLevel = DEFAULT_BRIGHTNESS_LEVEL;  // kept in flash as "bright"
 unsigned long lastKeyMs = 0;
+
+// The dim light is 3/8 of the chosen brightness: 48 at the default 128.
+void applyBrightness() {
+    int brightness = BRIGHTNESS_LEVELS[brightnessLevel];
+    if (screenLight == LIGHT_DIM) {
+        brightness = max((int)LOWEST_DIM, brightness * 3 / 8);
+    } else if (screenLight == LIGHT_OFF) {
+        brightness = 0;
+    }
+    M5Cardputer.Display.setBrightness(brightness);
+}
 
 void setScreenLight(ScreenLight light) {
     if (light == screenLight) {
         return;
     }
     screenLight = light;
-    uint8_t brightness = BRIGHTNESS_FULL;
-    if (light == LIGHT_DIM) {
-        brightness = BRIGHTNESS_DIM;
-    } else if (light == LIGHT_OFF) {
-        brightness = 0;
-    }
-    M5Cardputer.Display.setBrightness(brightness);
+    applyBrightness();
     screenDirty = true;
+}
+
+// Shows a short message in the status bar.
+void showInfo(const char* text, unsigned long ms) {
+    snprintf(infoText, sizeof(infoText), "%s", text);
+    infoUntilMs = millis() + ms;
+    screenDirty = true;
+}
+
+// The - key makes the screen darker and the + key brighter, one level at a
+// time. The status bar shows the level, like "Brightness 6 of 8".
+void changeBrightness(int step) {
+    int level = constrain(brightnessLevel + step, 0, BRIGHTNESS_LEVEL_COUNT - 1);
+    if (level != brightnessLevel) {
+        brightnessLevel = level;
+        settings.putUChar("bright", brightnessLevel);
+        applyBrightness();
+    }
+    char text[24];
+    snprintf(text, sizeof(text), "Brightness %d of %d", brightnessLevel + 1, BRIGHTNESS_LEVEL_COUNT);
+    showInfo(text, BRIGHTNESS_NOTICE_MS);
 }
 
 // Draws the whole screen and copies it to the display. Nothing is drawn
@@ -774,11 +981,14 @@ void render() {
     drawnFlash = flashIsOn();
     drawnSentNotice = sentNoticeIsOn();
     drawnAlarmNotice = alarmNoticeIsOn();
+    drawnInfo = infoIsOn();
 
     gfx->startWrite();
     gfx->fillScreen(COLOR_BACKGROUND);
     drawStatusBar();
-    if (settingWakeTime) {
+    if (alarmScreen == ALARM_SCREEN_LIST) {
+        drawAlarmListScreen();
+    } else if (alarmScreen == ALARM_SCREEN_TIME) {
         drawWakeTimeScreen();
     } else if (currentDevice == DEVICE_AC) {
         drawAcScreen();
@@ -867,6 +1077,26 @@ void loadAc() {
     ac.turbo = saved[6];
 }
 
+// Turns the AC on or off, and sends at once.
+void setAcPower(bool on) {
+    ac.power = on;
+    saveAc();
+    screenDirty = true;
+    sendAc(AC_POWER);
+}
+
+// Saves a change other than POWER and sends it after a short wait, so a run
+// of changes sends one frame. While the AC is off, nothing is sent.
+void acChanged(AcItem item) {
+    saveAc();
+    screenDirty = true;
+    if (ac.power) {
+        acSendPending = true;
+        acSendAtMs = millis() + AC_SEND_DELAY_MS;
+        acPendingItem = item;
+    }
+}
+
 // Handles a key on the AC screen. Returns true if holding the key down
 // repeats it.
 bool handleAcKey(uint8_t key) {
@@ -874,10 +1104,7 @@ bool handleAcKey(uint8_t key) {
     bool repeats = false;
 
     if (key == KEY_ENTER) {
-        ac.power = !ac.power;
-        saveAc();
-        screenDirty = true;
-        sendAc(AC_POWER);
+        setAcPower(!ac.power);
         return false;
     } else if (key == KEY_UP || key == KEY_DOWN) {
         // Auto mode always uses 25 degrees, so the arrows do nothing there.
@@ -910,14 +1137,7 @@ bool handleAcKey(uint8_t key) {
         return false;
     }
 
-    saveAc();
-    screenDirty = true;
-    if (ac.power) {
-        // Send after a short wait, so a run of keys sends one frame.
-        acSendPending = true;
-        acSendAtMs = millis() + AC_SEND_DELAY_MS;
-        acPendingItem = item;
-    }
+    acChanged(item);
     return repeats;
 }
 
@@ -930,40 +1150,147 @@ void switchDevice() {
 }
 
 // ---------------------------------------------------------------------------
-// The wake time.
+// The wake alarm.
 // ---------------------------------------------------------------------------
 
-void saveWakeTime(int minutes) {
-    if (minutes != wakeMinutes) {
-        // A new wake time can go off today, even if the old one already did.
-        lastAlarmDay = -1;
-        lastAlarmMinutes = -1;
-    }
-    wakeMinutes = minutes;
-    settings.putInt("wake", wakeMinutes);
-    if (minutes >= 0) {
-        rememberedWakeMinutes = minutes;
-        settings.putInt("remembered", rememberedWakeMinutes);
-    }
-    Serial.printf("[Dreo] Wake time %s\n", minutes < 0 ? "off" : formatMinutes(minutes).text);
+void saveArmed() {
+    settings.putChar("armed", armedPreset);
+    settings.putLong64("armedAt", armedAt);
+    screenDirty = true;
 }
 
-// Opens the wake time screen on the wake time, or on the one saved last if
-// the alarm is off. Enter then turns the alarm on.
-void openWakeTimeScreen() {
-    int minutes = wakeMinutes >= 0 ? wakeMinutes : rememberedWakeMinutes;
+// Picks a wake time for the next morning, or NO_PRESET for no alarm. The
+// alarm goes the next time the clock reaches the heater time, today or
+// tomorrow. Without the clock, checkAlarm() works that out once it is set.
+void armAlarm(int preset) {
+    armedPreset = preset;
+    armedAt = 0;
+    if (preset >= 0 && clockIsSet()) {
+        armedAt = nextTimeOfDay(heaterOnMinutes(presetWake[preset]));
+    }
+    saveArmed();
+
+    if (preset < 0) {
+        Serial.println("[Dreo] No alarm");
+    } else {
+        Serial.printf("[Dreo] Alarm %s, wake %s\n", PRESET_NAMES[preset], formatMinutes(presetWake[preset]).text);
+    }
+}
+
+// Starts the timer: POWER goes this many minutes from now. It needs the
+// clock, because the clock jumps from 1970 to today when it is set, and a
+// timer started before that would go off at once.
+bool startTimer(int minutes) {
+    if (minutes <= 0 || minutes >= MINUTES_PER_DAY || !clockIsSet()) {
+        return false;
+    }
+    timerMinutes = minutes;
+    settings.putInt("timerMin", timerMinutes);
+    armedPreset = ARMED_TIMER;
+    armedAt = time(nullptr) + minutes * 60L;
+    saveArmed();
+    Serial.printf("[Dreo] Timer, heater on in %d:%02d\n", minutes / 60, minutes % 60);
+    return true;
+}
+
+// Changes a wake time. If that one is picked, the alarm moves with it.
+void savePresetWake(int preset, int minutes) {
+    presetWake[preset] = minutes;
+    char key[8];
+    snprintf(key, sizeof(key), "wake%d", preset);
+    settings.putInt(key, minutes);
+    if (preset == armedPreset) {
+        armAlarm(preset);
+    }
+    screenDirty = true;
+}
+
+void loadAlarm() {
+    for (int preset = 0; preset < PRESET_COUNT; preset++) {
+        char key[8];
+        snprintf(key, sizeof(key), "wake%d", preset);
+        int minutes = settings.getInt(key, DEFAULT_WAKE_MINUTES[preset]);
+        presetWake[preset] = minutes >= 0 && minutes < MINUTES_PER_DAY ? minutes : DEFAULT_WAKE_MINUTES[preset];
+    }
+    int minutes = settings.getInt("timerMin", DEFAULT_TIMER_MINUTES);
+    timerMinutes = minutes > 0 && minutes < MINUTES_PER_DAY ? minutes : DEFAULT_TIMER_MINUTES;
+
+    int preset = settings.getChar("armed", NO_PRESET);
+    armedPreset = preset >= 0 && preset <= ARMED_TIMER ? preset : NO_PRESET;
+    armedAt = armedPreset >= 0 ? settings.getLong64("armedAt", 0) : 0;
+}
+
+// The wake time the list boxes first when nothing is picked: Weekend if the
+// next morning is a Saturday or Sunday, School if not. The next morning is
+// today until noon.
+int likelyPreset() {
+    if (!clockIsSet()) {
+        return PRESET_SCHOOL;
+    }
+    time_t now = time(nullptr);
+    struct tm local;
+    localtime_r(&now, &local);
+    int weekday = local.tm_hour < 12 ? local.tm_wday : (local.tm_wday + 1) % 7;
+    return weekday == 0 || weekday == 6 ? PRESET_WEEKEND : PRESET_SCHOOL;
+}
+
+void openAlarmList() {
+    selectedPreset = armedPreset >= 0 && armedPreset < PRESET_COUNT ? armedPreset : likelyPreset();
+    alarmScreen = ALARM_SCREEN_LIST;
+    screenDirty = true;
+}
+
+void closeAlarmScreen() {
+    alarmScreen = ALARM_SCREEN_CLOSED;
+    screenDirty = true;
+}
+
+// Opens the time screen on a length in minutes.
+void openTimeScreen(EditTarget target, int minutes) {
+    editTarget = target;
     editHours = minutes / 60;
     editMinutes = minutes % 60;
-    editAlarmOn = true;
     editField = FIELD_HOURS;
     digitsTyped = 0;
-    settingWakeTime = true;
+    alarmScreen = ALARM_SCREEN_TIME;
     screenDirty = true;
 }
 
-void closeWakeTimeScreen() {
-    settingWakeTime = false;
+// Picks a wake time from the list. Custom asks for the time first.
+void pickPreset(int preset) {
+    selectedPreset = preset;
+    if (preset == PRESET_CUSTOM) {
+        openTimeScreen(EDIT_WAKE_AND_PICK, presetWake[preset]);
+        return;
+    }
+    armAlarm(preset);
+    closeAlarmScreen();
+}
+
+// Handles a key on the alarm list. No key there repeats. The cells are in
+// two rows of two, so up and down change the row and left and right the
+// column.
+bool handleAlarmListKey(uint8_t key) {
     screenDirty = true;
+    if (key == KEY_UP || key == KEY_DOWN) {
+        selectedPreset ^= 2;
+    } else if (key == KEY_LEFT || key == KEY_RIGHT) {
+        selectedPreset ^= 1;
+    } else if (key >= '1' && key < '1' + PRESET_COUNT) {
+        pickPreset(key - '1');
+    } else if (key == '0') {
+        armAlarm(NO_PRESET);
+        closeAlarmScreen();
+    } else if (key == KEY_ENTER) {
+        pickPreset(selectedPreset);
+    } else if (key == KEY_EDIT) {
+        openTimeScreen(EDIT_WAKE, presetWake[selectedPreset]);
+    } else if (key == KEY_TIMER) {
+        openTimeScreen(EDIT_TIMER, timerMinutes);
+    } else if (key == KEY_CANCEL || key == KEY_ALARM) {
+        closeAlarmScreen();
+    }
+    return false;
 }
 
 void selectField(Field field) {
@@ -1020,12 +1347,22 @@ bool handleWakeTimeKey(uint8_t key) {
     screenDirty = true;
 
     if (key == KEY_ENTER) {
-        saveWakeTime(editAlarmOn ? editHours * 60 + editMinutes : -1);
-        closeWakeTimeScreen();
+        int minutes = editHours * 60 + editMinutes;
+        if (editTarget == EDIT_TIMER) {
+            if (startTimer(minutes)) {
+                closeAlarmScreen();
+            }
+        } else {
+            savePresetWake(selectedPreset, minutes);
+            if (editTarget == EDIT_WAKE_AND_PICK) {
+                armAlarm(selectedPreset);
+                closeAlarmScreen();
+            } else {
+                alarmScreen = ALARM_SCREEN_LIST;
+            }
+        }
     } else if (key == KEY_CANCEL) {
-        closeWakeTimeScreen();
-    } else if (key == KEY_WAKE_TIME) {
-        editAlarmOn = !editAlarmOn;
+        alarmScreen = ALARM_SCREEN_LIST;
     } else if (key == KEY_UP || key == KEY_DOWN) {
         stepField(key == KEY_UP);
         return true;
@@ -1042,8 +1379,8 @@ bool handleWakeTimeKey(uint8_t key) {
 // Handles a key on the heater screen. Returns true if holding the key down
 // repeats it.
 bool handleRemoteKey(uint8_t key) {
-    if (key == KEY_WAKE_TIME) {
-        openWakeTimeScreen();
+    if (key == KEY_ALARM) {
+        openAlarmList();
         return false;
     }
     for (int id = 0; id < BUTTON_COUNT; id++) {
@@ -1055,25 +1392,47 @@ bool handleRemoteKey(uint8_t key) {
     return false;
 }
 
-// Sends POWER once a day, HEAT_LEAD_MINUTES before the wake time.
+// Sends POWER when the picked alarm is due, then clears the pick. The pick is
+// cleared in flash before POWER goes, so a restart can't send it twice.
 void checkAlarm() {
-    if (wakeMinutes < 0 || !clockIsSet()) {
+    if (armedPreset < 0 || !clockIsSet()) {
+        return;
+    }
+    if (armedAt == 0) {
+        // A wake time picked before the clock was set. A timer always has its
+        // moment, so this would be a broken one from flash.
+        armAlarm(armedPreset == ARMED_TIMER ? NO_PRESET : armedPreset);
         return;
     }
     time_t now = time(nullptr);
-    struct tm local;
-    localtime_r(&now, &local);
-    int nowMinutes = local.tm_hour * 60 + local.tm_min;
-    if (nowMinutes != heaterOnMinutes(wakeMinutes) || local.tm_yday == lastAlarmDay) {
+    if (now < armedAt) {
         return;
     }
-    lastAlarmDay = local.tm_yday;
-    lastAlarmMinutes = nowMinutes;
+    const char* name = armedName();
+    time_t dueAt = armedAt;
+    armAlarm(NO_PRESET);
+
+    if (now - dueAt > LATE_LIMIT_SECONDS) {
+        Serial.printf("[Dreo] Alarm %s dropped, %ld minutes late\n", name, (long)(now - dueAt) / 60);
+        return;
+    }
+    struct tm local;
+    localtime_r(&now, &local);
+    lastAlarmMinutes = local.tm_hour * 60 + local.tm_min;
     lastAlarmAt = now;
-    Serial.printf("[Dreo] Alarm at %s\n", formatMinutes(nowMinutes).text);
+    Serial.printf("[Dreo] Alarm %s at %s\n", name, formatMinutes(lastAlarmMinutes).text);
 
     sendButton(BUTTON_POWER);
-    screenDirty = true;
+}
+
+// Shows the IP address in the status bar, for a phone that can't open
+// dreoremote.local.
+void showAddress() {
+    if (WiFi.status() == WL_CONNECTED) {
+        showInfo(WiFi.localIP().toString().c_str(), ADDRESS_NOTICE_MS);
+    } else {
+        showInfo("No Wi-Fi", ADDRESS_NOTICE_MS);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1109,11 +1468,23 @@ bool contains(const uint8_t keys[], int count, uint8_t key) {
 }
 
 bool handleKey(uint8_t key) {
-    if (settingWakeTime) {
+    // The brightness keys work on every screen, and repeat while held.
+    if (key == KEY_DIMMER || key == KEY_BRIGHTER) {
+        changeBrightness(key == KEY_BRIGHTER ? 1 : -1);
+        return true;
+    }
+    if (alarmScreen == ALARM_SCREEN_LIST) {
+        return handleAlarmListKey(key);
+    }
+    if (alarmScreen == ALARM_SCREEN_TIME) {
         return handleWakeTimeKey(key);
     }
     if (key == KEY_SWITCH_DEVICE) {
         switchDevice();
+        return false;
+    }
+    if (key == KEY_ADDRESS) {
+        showAddress();
         return false;
     }
     if (currentDevice == DEVICE_AC) {
@@ -1125,7 +1496,7 @@ bool handleKey(uint8_t key) {
 // The wake time and the AC temperature move faster than a held remote
 // button repeats.
 bool fastRepeat() {
-    return settingWakeTime || currentDevice == DEVICE_AC;
+    return alarmScreen == ALARM_SCREEN_TIME || currentDevice == DEVICE_AC;
 }
 
 void readKeyboard() {
@@ -1179,8 +1550,8 @@ void readKeyboard() {
 void updateScreenLight() {
     unsigned long idleMs = millis() - lastKeyMs;
     if (idleMs >= OFF_AFTER_MS) {
-        if (screenLight != LIGHT_OFF && settingWakeTime) {
-            closeWakeTimeScreen();  // an unsaved wake time is dropped
+        if (screenLight != LIGHT_OFF && alarmScreen != ALARM_SCREEN_CLOSED) {
+            closeAlarmScreen();  // an unsaved wake time is dropped
         }
         setScreenLight(LIGHT_OFF);
     } else if (idleMs >= DIM_AFTER_MS) {
@@ -1240,6 +1611,232 @@ void pollStatus() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The phone page.
+//
+// The Cardputer serves a page at http://dreoremote.local/, or at its IP
+// address, which the W key shows. A phone on the same Wi-Fi opens it. The
+// page calls the URLs below, and Apple Shortcuts can call them too. Each one
+// answers with the state as JSON, and takes GET or POST.
+//
+//   /api/state
+//   /api/heater?button=power        power, temp_up, temp_down, mode, timer, mute or lights
+//   /api/ac?power=1&temp=22         any of power, mode, temp, fan, swing, light and turbo
+//   /api/alarm?preset=0             0 School, 1 Late, 2 Weekend, 3 Custom, -1 no alarm
+//   /api/wake?preset=0&time=06:15   changes a wake time
+//   /api/timer?minutes=150          heater POWER in 2 hours 30 minutes, in place of the alarm
+//
+// If config.h defines WEB_PIN, every URL but /api/state also needs pin=.
+// Modes are 0 auto, 1 cool, 2 dry, 3 fan, 4 heat. Fans are 0 auto, 1 low,
+// 2 medium, 3 high.
+// ---------------------------------------------------------------------------
+
+const char* const HOST_NAME = "dreoremote";
+WebServer server(80);
+bool mdnsStarted = false;
+
+// Announces dreoremote.local once the Wi-Fi is up.
+void startMdnsOnce() {
+    if (mdnsStarted || WiFi.status() != WL_CONNECTED) {
+        return;
+    }
+    mdnsStarted = MDNS.begin(HOST_NAME);
+    if (mdnsStarted) {
+        MDNS.addService("http", "tcp", 80);
+    }
+    Serial.printf("[Web] http://%s.local/ or http://%s/\n", HOST_NAME, WiFi.localIP().toString().c_str());
+}
+
+String stateJson() {
+    gree::State shown = gree::normalized(ac);
+    char buffer[200];
+    String json = "{";
+
+    char sent[24] = "";
+    if (sentNoticeIsOn()) {
+        snprintf(sent, sizeof(sent), "%s %s", DEVICE_NAMES[sentDevice], sentName);
+    }
+    snprintf(buffer, sizeof(buffer), "\"clock\":\"%s\",\"sent\":\"%s\",",
+             clockMinutes >= 0 ? formatMinutes(clockMinutes).text : "", sent);
+    json += buffer;
+
+    snprintf(buffer, sizeof(buffer),
+             "\"ac\":{\"power\":%s,\"mode\":%d,\"temp\":%d,\"fan\":%d,\"swing\":%s,\"light\":%s,\"turbo\":%s},",
+             shown.power ? "true" : "false", shown.mode, shown.temp, shown.fan, shown.swing ? "true" : "false",
+             shown.light ? "true" : "false", shown.turbo ? "true" : "false");
+    json += buffer;
+
+    json += "\"presets\":[";
+    for (int preset = 0; preset < PRESET_COUNT; preset++) {
+        snprintf(buffer, sizeof(buffer), "%s{\"name\":\"%s\",\"wake\":\"%s\",\"heat\":\"%s\"}", preset ? "," : "",
+                 PRESET_NAMES[preset], formatMinutes(presetWake[preset]).text,
+                 formatMinutes(heaterOnMinutes(presetWake[preset])).text);
+        json += buffer;
+    }
+    json += "],";
+
+    // When the picked alarm goes, like "Tue 05:00".
+    char armedText[16] = "";
+    if (armedPreset >= 0 && armedAt != 0) {
+        struct tm local;
+        localtime_r(&armedAt, &local);
+        strftime(armedText, sizeof(armedText), "%a %H:%M", &local);
+    }
+    snprintf(buffer, sizeof(buffer), "\"armed\":%d,\"armedAt\":\"%s\",\"lastAlarm\":\"%s\",\"timerMinutes\":%d}",
+             armedPreset, armedText, alarmNoticeIsOn() ? formatMinutes(lastAlarmMinutes).text : "", timerMinutes);
+    json += buffer;
+    return json;
+}
+
+void sendState() {
+    server.send(200, "application/json", stateJson());
+}
+
+void sendError(int code, const char* message) {
+    server.send(code, "application/json", String("{\"error\":\"") + message + "\"}");
+}
+
+// False, after answering 403, if config.h has a WEB_PIN and the request
+// doesn't carry it.
+bool pinIsRight() {
+#ifdef WEB_PIN
+    if (server.arg("pin") != WEB_PIN) {
+        sendError(403, "pin");
+        return false;
+    }
+#endif
+    return true;
+}
+
+bool argIsOn(const char* name) {
+    String value = server.arg(name);
+    return value == "1" || value == "true" || value == "on";
+}
+
+void handleApiHeater() {
+    if (!pinIsRight()) {
+        return;
+    }
+    String name = server.arg("button");
+    for (int id = 0; id < BUTTON_COUNT; id++) {
+        if (name == BUTTONS[id].urlName) {
+            sendButton((ButtonId)id);
+            sendState();
+            return;
+        }
+    }
+    sendError(400, "button");
+}
+
+// Applies the AC settings in the request the way the keys do: auto mode
+// keeps 25 degrees, dry mode keeps the low fan, and out-of-range values
+// change nothing. A change of power sends at once. Other changes send after
+// AC_SEND_DELAY_MS.
+void handleApiAc() {
+    if (!pinIsRight()) {
+        return;
+    }
+    AcItem changed = AC_ITEM_COUNT;  // none yet
+
+    if (server.hasArg("mode")) {
+        long mode = server.arg("mode").toInt();
+        if (mode >= 0 && mode < gree::MODE_COUNT && mode != ac.mode) {
+            ac.mode = mode;
+            changed = AC_MODE;
+        }
+    }
+    if (server.hasArg("temp")) {
+        long temp = server.arg("temp").toInt();
+        if (ac.mode != gree::MODE_AUTO && temp >= gree::MIN_TEMP && temp <= gree::MAX_TEMP && temp != ac.temp) {
+            changed = temp > ac.temp ? AC_TEMP_UP : AC_TEMP_DOWN;
+            ac.temp = temp;
+        }
+    }
+    if (server.hasArg("fan")) {
+        long fan = server.arg("fan").toInt();
+        if (ac.mode != gree::MODE_DRY && fan >= 0 && fan < gree::FAN_COUNT && fan != ac.fan) {
+            ac.fan = fan;
+            changed = AC_FAN;
+        }
+    }
+    if (server.hasArg("swing") && argIsOn("swing") != ac.swing) {
+        ac.swing = !ac.swing;
+        changed = AC_SWING;
+    }
+    if (server.hasArg("light") && argIsOn("light") != ac.light) {
+        ac.light = !ac.light;
+        changed = AC_LIGHT;
+    }
+    if (server.hasArg("turbo") && argIsOn("turbo") != ac.turbo) {
+        ac.turbo = !ac.turbo;
+        changed = AC_TURBO;
+    }
+
+    if (server.hasArg("power") && argIsOn("power") != ac.power) {
+        setAcPower(!ac.power);  // the frame carries the other changes too
+    } else if (changed != AC_ITEM_COUNT) {
+        acChanged(changed);
+    }
+    sendState();
+}
+
+void handleApiAlarm() {
+    if (!pinIsRight()) {
+        return;
+    }
+    long preset = server.hasArg("preset") ? server.arg("preset").toInt() : -2;
+    if (preset < NO_PRESET || preset >= PRESET_COUNT) {
+        sendError(400, "preset");
+        return;
+    }
+    armAlarm(preset);
+    sendState();
+}
+
+void handleApiWake() {
+    if (!pinIsRight()) {
+        return;
+    }
+    long preset = server.hasArg("preset") ? server.arg("preset").toInt() : -1;
+    int hours = -1;
+    int minutes = -1;
+    sscanf(server.arg("time").c_str(), "%d:%d", &hours, &minutes);
+    if (preset < 0 || preset >= PRESET_COUNT || hours < 0 || hours > 23 || minutes < 0 || minutes > 59) {
+        sendError(400, "preset or time");
+        return;
+    }
+    savePresetWake(preset, hours * 60 + minutes);
+    sendState();
+}
+
+void handleApiTimer() {
+    if (!pinIsRight()) {
+        return;
+    }
+    long minutes = server.hasArg("minutes") ? server.arg("minutes").toInt() : 0;
+    if (minutes <= 0 || minutes >= MINUTES_PER_DAY) {
+        sendError(400, "minutes");
+        return;
+    }
+    if (!startTimer(minutes)) {
+        sendError(409, "no clock");
+        return;
+    }
+    sendState();
+}
+
+void startWebServer() {
+    server.on("/", HTTP_GET, [] { server.send(200, "text/html", WEB_PAGE); });
+    server.on("/api/state", sendState);
+    server.on("/api/heater", handleApiHeater);
+    server.on("/api/ac", handleApiAc);
+    server.on("/api/alarm", handleApiAlarm);
+    server.on("/api/wake", handleApiWake);
+    server.on("/api/timer", handleApiTimer);
+    server.onNotFound([] { sendError(404, "not found"); });
+    server.begin();
+}
+
 void setup() {
     Serial.begin(115200);
 
@@ -1249,7 +1846,11 @@ void setup() {
     // rotation 0 is the 240 x 135 landscape screen with the keyboard below it.
     // Older M5Stack examples call setRotation(1), which is portrait here.
     M5Cardputer.Display.setRotation(0);
-    M5Cardputer.Display.setBrightness(BRIGHTNESS_FULL);
+
+    settings.begin("dreo", false);
+    int level = settings.getUChar("bright", DEFAULT_BRIGHTNESS_LEVEL);
+    brightnessLevel = level < BRIGHTNESS_LEVEL_COUNT ? level : DEFAULT_BRIGHTNESS_LEVEL;
+    applyBrightness();
 
     // The canvas takes 65 KB. The Cardputer ADV has no PSRAM, so it goes in
     // the main memory. If it doesn't fit, draw straight to the display.
@@ -1263,9 +1864,7 @@ void setup() {
     IrSender.begin(DISABLE_LED_FEEDBACK);
     IrSender.setSendPin(IR_PIN);
 
-    settings.begin("dreo", false);
-    wakeMinutes = settings.getInt("wake", -1);
-    rememberedWakeMinutes = settings.getInt("remembered", wakeMinutes >= 0 ? wakeMinutes : FIRST_WAKE_MINUTES);
+    loadAlarm();
     loadAc();
     uint8_t device = settings.getUChar("device", DEVICE_HEATER);
     currentDevice = device < DEVICE_COUNT ? (Device)device : DEVICE_HEATER;
@@ -1273,22 +1872,26 @@ void setup() {
     // The Cardputer keeps reconnecting on its own if the Wi-Fi drops, and the
     // time server is asked again every hour.
     WiFi.mode(WIFI_STA);
+    WiFi.setHostname(HOST_NAME);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     configTzTime(TIME_ZONE, "pool.ntp.org", "time.google.com");
+    startWebServer();
 
     lastKeyMs = millis();
     pollStatus();
     render();
-    Serial.printf("[Dreo] Ready. Wake time %s\n", wakeMinutes < 0 ? "off" : formatMinutes(wakeMinutes).text);
+    Serial.printf("[Dreo] Ready. Alarm %s\n", armedPreset < 0 ? "none" : armedName());
 }
 
 void loop() {
     M5Cardputer.update();
 
     readKeyboard();
+    server.handleClient();
     checkAlarm();
     updateScreenLight();
     pollStatus();
+    startMdnsOnce();
 
     // A held arrow key keeps the frame waiting until the key comes up.
     if (acSendPending && !repeating && (long)(millis() - acSendAtMs) >= 0) {
@@ -1300,7 +1903,8 @@ void loop() {
     if (sentItem != NO_ITEM && millis() - sentAtMs >= SENT_NOTICE_MS) {
         sentItem = NO_ITEM;
     }
-    if (drawnFlash != flashIsOn() || drawnSentNotice != sentNoticeIsOn() || drawnAlarmNotice != alarmNoticeIsOn()) {
+    if (drawnFlash != flashIsOn() || drawnSentNotice != sentNoticeIsOn() || drawnAlarmNotice != alarmNoticeIsOn() ||
+        drawnInfo != infoIsOn()) {
         screenDirty = true;
     }
     if (screenDirty) {
