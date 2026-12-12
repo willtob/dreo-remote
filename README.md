@@ -24,6 +24,7 @@ The top line shows the time, the Wi-Fi signal and the battery. Under it are the 
 | `L` | LIGHTS (turns the lights off) |
 | `A` | Open the alarm list |
 | `W` | Show the Cardputer's IP address for 6 seconds, for the phone page |
+| `U` | Look for a new build on GitHub now. See [Updates](#updates). |
 
 A key sends its button once per press. The button turns white on the screen, and the top line says which button went, like "Sent MODE", for 2 seconds. Hold the TEMP + or TEMP − key for half a second and it sends again about 3 times a second. The other keys don't repeat. Shift and Fn change nothing.
 
@@ -108,13 +109,13 @@ The timer takes the place of the alarm, because only one can be picked at a time
 
 The wake times, the pick and a running timer stay in flash through a restart. If the Cardputer was off when the alarm or timer was due, it still goes up to 15 minutes late, and later than that it is dropped. If the screen turns itself off while the alarm list or the time screen is open, the screen closes without a change.
 
-The Cardputer joins your Wi-Fi to get the time, so it needs `src/config.h`:
+The Cardputer joins your Wi-Fi to get the time, so the first build you install needs `src/config.h`:
 
 ```bash
 cp src/config.example.h src/config.h
 ```
 
-Put your Wi-Fi name and password in it, and change `TIME_ZONE` if you're not on Central European Time. Git ignores `src/config.h`.
+Put your Wi-Fi name and password in it, and change `TIME_ZONE` if you're not on Central European Time. Git ignores `src/config.h`. A build made with it saves the Wi-Fi name, the password, the time zone and the PIN to the Cardputer's flash. The builds from GitHub have no `config.h` and use what is saved there. Without saved settings, the top line says "No Wi-Fi set up".
 
 For the alarm to work:
 
@@ -129,7 +130,7 @@ If the phone can't open `dreoremote.local`, which happens on some Android phones
 
 The page works only on your home Wi-Fi, because the Cardputer has to be in the room to send IR anyway. POWER on the heater toggles it, and the Cardputer can't see whether the heater is on, so press POWER from the phone only when you know what state the heater is in. The AC doesn't have this problem, because each AC frame says on or off.
 
-Anyone on the Wi-Fi can use the page. To ask for a PIN, define `WEB_PIN` in `src/config.h`, as `src/config.example.h` shows.
+Anyone on the Wi-Fi can use the page. To ask for a PIN, define `WEB_PIN` in `src/config.h`, as `src/config.example.h` shows, and install that build once from a computer.
 
 The page calls these URLs, and Apple Shortcuts can call them too with "Get contents of URL", for example "Hey Siri, AC on". Each one takes GET or POST and answers with the whole state as JSON.
 
@@ -143,6 +144,18 @@ The page calls these URLs, and Apple Shortcuts can call them too with "Get conte
 | `/api/timer?minutes=150` | Starts the timer: heater POWER in 2 hours 30 minutes |
 
 AC modes are `0` auto, `1` cool, `2` dry, `3` fan and `4` heat. Fans are `0` auto, `1` low, `2` medium and `3` high. With a PIN, add `&pin=1234` to every URL but `/api/state`.
+
+## Updates
+
+A GitHub Action builds every push to `main` that changes `src/`, `platformio.ini` or the Action itself. It publishes each build as a release named `build-N`, with the firmware as `DreoRemote.bin` and the number in `version.txt`. N is the Action's run number and goes up by 1 each time.
+
+The Cardputer checks GitHub a minute after it gets the time and then every 6 hours. When the newest release has a higher number than its own build, it downloads `DreoRemote.bin` to the SD card as `apps/DreoRemote.bin`. A green arrow then shows in the top line, between the tabs and the Wi-Fi bars. To install it, open Launcher's SD menu and pick `apps/DreoRemote.bin`. If the top line says "No Wi-Fi set up" after the install, Launcher erased the saved settings, so install a build made with `src/config.h` again.
+
+The Cardputer doesn't install the build itself. Launcher keeps each app in its own flash slot, and an app can't write over the slot it runs from. The usual self-update writes into the next slot, which can hold another Launcher app.
+
+The download runs in the background, so the keys, the phone page and the alarm keep working. `U` checks at once and shows the result in the top line, like "Up to date, build 12" or "Build 13 is on SD card". The bottom of the phone page shows the build number and the same result. A build made on a computer is build 0, so it always finds the newest GitHub build.
+
+The Cardputer checks GitHub's certificate with the root certificates built into ESP-IDF, so the clock has to be set before a check.
 
 ## The codes
 
@@ -172,7 +185,7 @@ On a computer, the port gives the same bytes and timings as `encoder.py` for all
 ~/.platformio/penv/bin/pio run
 ```
 
-Libraries: M5Cardputer and IRremote. The build stops with an error until `src/config.h` exists. The IR LED is on GPIO 44.
+Libraries: M5Cardputer and IRremote. The build works without `src/config.h`, and then uses the Wi-Fi settings saved in flash. The IR LED is on GPIO 44.
 
 ## Loading it next to Launcher
 

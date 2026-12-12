@@ -1,9 +1,13 @@
 // Copy this file to src/config.h and fill it in. Git ignores src/config.h,
 // so the Wi-Fi password stays off GitHub.
+//
+// A build made with this file saves these settings to the Cardputer's flash.
+// The builds from GitHub have no config.h and use the saved settings, so
+// install a build made with it from a computer once.
 
 #pragma once
 
-// The Cardputer joins this network only to get the time.
+// The Cardputer joins this network for the time, the phone page and updates.
 const char* WIFI_SSID = "your-network";
 const char* WIFI_PASSWORD = "your-password";
 
