@@ -81,6 +81,8 @@ button:disabled { opacity: .35; }
 .preset button.on { background: var(--on); }
 .preset.timer input { width: 56px; }
 .preset.timer span:not(.name) { color: var(--quiet); }
+#build { text-align: center; }
+#build.ready { color: var(--good); }
 </style>
 </head>
 <body>
@@ -132,6 +134,8 @@ button:disabled { opacity: .35; }
   <button id="alarmOff" class="full">No alarm</button>
   <p class="hint">Pick the alarm for the next morning. The heater gets Power an hour before the wake time, once. The timer sends Power after the hours and minutes you set, in place of the alarm.</p>
 </section>
+
+<p class="hint" id="build"></p>
 
 <script>
 const MODE_NAMES = ['Auto', 'Cool', 'Dry', 'Fan', 'Heat'];
@@ -252,6 +256,19 @@ function show(s) {
   } else {
     $('alarmStatus').textContent = 'No alarm picked.';
   }
+
+  const build = s.build ? 'Build ' + s.build : 'Build from a computer';
+  const UPDATE_TEXT = {
+    checking: 'Checking GitHub for a new build.',
+    downloading: 'Saving build ' + s.newest + ' to the SD card.',
+    current: 'This is the newest build.',
+    ready: 'Build ' + s.onCard + ' is on the SD card. Install DreoRemote.bin from Launcher\'s SD menu.',
+    nocard: 'Build ' + s.newest + ' is on GitHub. Put an SD card in to get it.',
+    failed: 'The last update check failed.',
+  };
+  const ready = s.update === 'ready' && s.onCard > s.build;
+  $('build').textContent = build + '. ' + (UPDATE_TEXT[s.update] || '');
+  $('build').classList.toggle('ready', ready);
 }
 
 call('/api/state');

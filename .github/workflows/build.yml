@@ -1,0 +1,61 @@
+# Builds the firmware for every push to main and publishes it as a release
+# named build-N. The Cardputer reads version.txt from the newest release and
+# saves DreoRemote.bin to its SD card when N is higher than its own build.
+# See src/updater.h.
+#
+# The build has no src/config.h, so it holds no Wi-Fi password. It uses the
+# Wi-Fi settings that a build made with config.h saved to the Cardputer's
+# flash.
+
+name: Build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "platformio.ini"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: platformio-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Build
+        env:
+          PLATFORMIO_BUILD_FLAGS: -DFIRMWARE_BUILD=${{ github.run_number }}
+        run: pio run
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ github.run_number }}
+        run: |
+          mkdir release
+          cp .pio/build/cardputer_adv/firmware.bin release/DreoRemote.bin
+          echo "$BUILD" > release/version.txt
+          git log -1 --format='%B' > release/notes.txt
+          gh release create "build-$BUILD" release/DreoRemote.bin release/version.txt \
+            --target "$GITHUB_SHA" --title "Build $BUILD" --notes-file release/notes.txt --latest

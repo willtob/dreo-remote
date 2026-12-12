@@ -16,6 +16,7 @@
 //   l           LIGHTS (turns the heater's lights off)
 //   a           open the alarm list
 //   w           show the Cardputer's IP address, for the phone page
+//   u           look for a new build on GitHub, see updater.h
 //   - and +     make the screen darker or brighter, on every screen
 //
 // A key sends that button's code from the Cardputer's IR LED (GPIO 44), the
@@ -25,7 +26,7 @@
 // evening you pick one for the next morning, and the Cardputer sends POWER
 // one hour before it. After it goes, nothing is picked, so a morning without
 // a pick has no alarm. In place of a wake time, the timer sends POWER after
-// a number of hours and minutes. The Cardputer joins the Wi-Fi in
+// a number of hours and minutes. The Cardputer joins the Wi-Fi saved from
 // src/config.h to get the time. POWER toggles the heater, so the heater has
 // to be off when the alarm goes.
 //
@@ -86,13 +87,24 @@
 #include <time.h>
 
 #include "gree_ac.h"
+#include "updater.h"
 #include "web_page.h"
 
+// src/config.h has the Wi-Fi name and password. A build made with it copies
+// them to flash, so a build made without it, like the ones GitHub makes,
+// still joins the Wi-Fi. See loadNetworkSettings().
 #if __has_include("config.h")
 #include "config.h"
-#else
-#error "Copy src/config.example.h to src/config.h and put your Wi-Fi name and password in it."
+#define HAVE_CONFIG_H 1
 #endif
+
+// The GitHub Action sets this to the build's number. A build made on a
+// computer is build 0.
+#ifndef FIRMWARE_BUILD
+#define FIRMWARE_BUILD 0
+#endif
+
+const char* const DEFAULT_TIME_ZONE = "CET-1CEST,M3.5.0,M10.5.0/3";
 
 const int IR_PIN = 44;        // the Cardputer's IR LED
 const int CARRIER_KHZ = 38;   // the remote's carrier frequency
@@ -193,6 +205,7 @@ const uint8_t KEY_ALARM = 'a';      // opens the alarm list, and closes it again
 const uint8_t KEY_EDIT = 'e';       // on the alarm list, changes the boxed wake time
 const uint8_t KEY_TIMER = 't';      // on the alarm list, opens the timer
 const uint8_t KEY_ADDRESS = 'w';    // shows the IP address for the phone page
+const uint8_t KEY_UPDATE = 'u';     // looks for a new build on GitHub
 const uint8_t KEY_DIMMER = '-';     // makes the screen darker
 const uint8_t KEY_BRIGHTER = '=';   // makes the screen brighter. The key has + printed on it.
 const uint8_t KEY_UP = ';';         // the four keys with arrows printed on them
@@ -280,6 +293,13 @@ const long LATE_LIMIT_SECONDS = 15L * 60;
 const long ALARM_NOTICE_SECONDS = 12L * 60 * 60;
 
 Preferences settings;       // everything in flash is kept under "dreo"
+
+// The Wi-Fi, the time zone and the phone page's PIN, from flash. They are
+// kept as "ssid", "pass", "tz" and "pin". loadNetworkSettings() fills them in.
+String wifiSsid;
+String wifiPassword;
+String timeZone;
+String webPin;  // empty for no PIN
 int lastAlarmMinutes = -1;  // when the alarm last sent POWER, or -1 if it hasn't
 time_t lastAlarmAt = 0;     // the same moment as a clock time
 
@@ -468,6 +488,12 @@ bool drawnFlash = false;
 bool drawnSentNotice = false;
 bool drawnAlarmNotice = false;
 bool drawnInfo = false;
+bool drawnUpdateReady = false;
+
+// True while a newer build than this one waits on the SD card.
+bool updateIsReady() {
+    return updater::status() == updater::READY && updater::onCard() > FIRMWARE_BUILD;
+}
 
 // True while this item's cell is lit for a send.
 bool itemIsLit(Device device, int item) {
@@ -521,8 +547,8 @@ int drawKey(int x, int y, const char* label, KeySymbol symbol = SYMBOL_NONE, boo
 }
 
 // The device tabs: a small Tab key, then one label per device. The open
-// device's label is light, like a key badge.
-void drawDeviceTabs(int x) {
+// device's label is light, like a key badge. Returns the x after the tabs.
+int drawDeviceTabs(int x) {
     gfx->setFont(FONT_TINY);
     int keyWidth = gfx->textWidth("Tab") + 8;
     gfx->fillRoundRect(x, 3, keyWidth, 14, 3, COLOR_QUIET);
@@ -540,6 +566,15 @@ void drawDeviceTabs(int x) {
         }
         x += width + 2;
     }
+    return x;
+}
+
+// A green arrow into a tray, between the tabs and the Wi-Fi bars, while a new
+// build waits on the SD card.
+void drawUpdateMark(int x) {
+    gfx->fillRect(x + 3, 4, 3, 6, COLOR_GOOD);
+    gfx->fillTriangle(x, 9, x + 8, 9, x + 4, 13, COLOR_GOOD);
+    gfx->fillRect(x, 15, 9, 2, COLOR_GOOD);
 }
 
 // The top line has the time, a message, the Wi-Fi signal and the battery.
@@ -572,10 +607,15 @@ void drawStatusBar() {
         char message[24];
         snprintf(message, sizeof(message), "%s time", PRESET_NAMES[selectedPreset]);
         drawText(message, 62, 16, FONT_PLAIN, COLOR_ALARM);
+    } else if (wifiSsid.isEmpty()) {
+        drawText("No Wi-Fi set up", 62, 16, FONT_PLAIN, COLOR_BAD);
     } else if (clockMinutes < 0) {
         drawText(wifiBars > 0 ? "Getting time" : "Joining Wi-Fi", 62, 16, FONT_PLAIN, COLOR_ALARM);
     } else {
-        drawDeviceTabs(62);
+        int tabsEnd = drawDeviceTabs(62);
+        if (drawnUpdateReady) {
+            drawUpdateMark(tabsEnd + 4);
+        }
     }
 
     // The Wi-Fi signal is four bars, lit by its strength. A red line crosses
@@ -982,6 +1022,7 @@ void render() {
     drawnSentNotice = sentNoticeIsOn();
     drawnAlarmNotice = alarmNoticeIsOn();
     drawnInfo = infoIsOn();
+    drawnUpdateReady = updateIsReady();
 
     gfx->startWrite();
     gfx->fillScreen(COLOR_BACKGROUND);
@@ -1436,6 +1477,93 @@ void showAddress() {
 }
 
 // ---------------------------------------------------------------------------
+// Updates. updater.h looks for a new build on GitHub and saves it to the SD
+// card. It looks a minute after the clock is set and then every 6 hours. The
+// U key looks at once and shows the result in the status bar.
+// ---------------------------------------------------------------------------
+
+const unsigned long UPDATE_FIRST_CHECK_MS = 60UL * 1000;
+const unsigned long UPDATE_EVERY_MS = 6UL * 60 * 60 * 1000;
+const unsigned long UPDATE_RETRY_MS = 5UL * 60 * 1000;  // when the Wi-Fi was down at check time
+const unsigned long UPDATE_NOTICE_MS = 6000;
+
+bool updateAsked = false;  // the U key started this check, so the status bar shows how it goes
+
+// The update's state as a short line for the status bar.
+void showUpdateStatus() {
+    char text[32];
+    switch (updater::status()) {
+        case updater::IDLE:
+            snprintf(text, sizeof(text), "Not checked yet");
+            break;
+        case updater::CHECKING:
+            snprintf(text, sizeof(text), "Checking GitHub");
+            break;
+        case updater::DOWNLOADING:
+            snprintf(text, sizeof(text), "Saving build %d to SD", updater::newest());
+            break;
+        case updater::UP_TO_DATE:
+            snprintf(text, sizeof(text), "Up to date, build %d", FIRMWARE_BUILD);
+            break;
+        case updater::READY:
+            snprintf(text, sizeof(text), "Build %d is on SD card", updater::onCard());
+            break;
+        case updater::NO_CARD:
+            snprintf(text, sizeof(text), "Build %d: no SD card", updater::newest());
+            break;
+        case updater::FAILED:
+            snprintf(text, sizeof(text), "Update check failed");
+            break;
+    }
+    showInfo(text, UPDATE_NOTICE_MS);
+}
+
+void checkForUpdateNow() {
+    if (WiFi.status() != WL_CONNECTED) {
+        showInfo("No Wi-Fi", UPDATE_NOTICE_MS);
+    } else if (!clockIsSet()) {
+        showInfo("Getting time", UPDATE_NOTICE_MS);  // the certificate check needs the date
+    } else {
+        updateAsked = updater::startCheck() || updateAsked;
+        showUpdateStatus();
+    }
+}
+
+// Starts the checks on time, and redraws when a check ends.
+void pollUpdater() {
+    static updater::Status lastStatus = updater::IDLE;
+    static bool scheduled = false;
+    static unsigned long nextCheckMs = 0;
+
+    updater::Status status = updater::status();
+    if (status != lastStatus) {
+        lastStatus = status;
+        screenDirty = true;
+        if (status == updater::READY && updater::onCard() != settings.getInt("sdBuild", 0)) {
+            settings.putInt("sdBuild", updater::onCard());
+        }
+        if (updateAsked) {
+            showUpdateStatus();
+        }
+    }
+    if (updateAsked && !updater::busy()) {
+        updateAsked = false;
+    }
+
+    if (!clockIsSet()) {
+        return;
+    }
+    if (!scheduled) {
+        scheduled = true;
+        nextCheckMs = millis() + UPDATE_FIRST_CHECK_MS;
+    }
+    if ((long)(millis() - nextCheckMs) >= 0) {
+        bool started = updater::startCheck() || updater::busy();
+        nextCheckMs = millis() + (started ? UPDATE_EVERY_MS : UPDATE_RETRY_MS);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The keyboard.
 //
 // A key acts once, when it goes down. The keyboard reports every key that is
@@ -1485,6 +1613,10 @@ bool handleKey(uint8_t key) {
     }
     if (key == KEY_ADDRESS) {
         showAddress();
+        return false;
+    }
+    if (key == KEY_UPDATE) {
+        checkForUpdateNow();
         return false;
     }
     if (currentDevice == DEVICE_AC) {
@@ -1626,7 +1758,7 @@ void pollStatus() {
 //   /api/wake?preset=0&time=06:15   changes a wake time
 //   /api/timer?minutes=150          heater POWER in 2 hours 30 minutes, in place of the alarm
 //
-// If config.h defines WEB_PIN, every URL but /api/state also needs pin=.
+// With a PIN, every URL but /api/state also needs pin=. config.h sets it.
 // Modes are 0 auto, 1 cool, 2 dry, 3 fan, 4 heat. Fans are 0 auto, 1 low,
 // 2 medium, 3 high.
 // ---------------------------------------------------------------------------
@@ -1682,8 +1814,14 @@ String stateJson() {
         localtime_r(&armedAt, &local);
         strftime(armedText, sizeof(armedText), "%a %H:%M", &local);
     }
-    snprintf(buffer, sizeof(buffer), "\"armed\":%d,\"armedAt\":\"%s\",\"lastAlarm\":\"%s\",\"timerMinutes\":%d}",
+    snprintf(buffer, sizeof(buffer), "\"armed\":%d,\"armedAt\":\"%s\",\"lastAlarm\":\"%s\",\"timerMinutes\":%d,",
              armedPreset, armedText, alarmNoticeIsOn() ? formatMinutes(lastAlarmMinutes).text : "", timerMinutes);
+    json += buffer;
+
+    // The update, for the line at the bottom of the page.
+    const char* const UPDATE_NAMES[] = {"idle", "checking", "downloading", "current", "ready", "nocard", "failed"};
+    snprintf(buffer, sizeof(buffer), "\"build\":%d,\"update\":\"%s\",\"newest\":%d,\"onCard\":%d}", FIRMWARE_BUILD,
+             UPDATE_NAMES[updater::status()], updater::newest(), updater::onCard());
     json += buffer;
     return json;
 }
@@ -1696,15 +1834,13 @@ void sendError(int code, const char* message) {
     server.send(code, "application/json", String("{\"error\":\"") + message + "\"}");
 }
 
-// False, after answering 403, if config.h has a WEB_PIN and the request
-// doesn't carry it.
+// False, after answering 403, if there is a PIN and the request doesn't
+// carry it.
 bool pinIsRight() {
-#ifdef WEB_PIN
-    if (server.arg("pin") != WEB_PIN) {
+    if (!webPin.isEmpty() && server.arg("pin") != webPin) {
         sendError(403, "pin");
         return false;
     }
-#endif
     return true;
 }
 
@@ -1837,6 +1973,34 @@ void startWebServer() {
     server.begin();
 }
 
+// Writes a setting to flash only if it changed, to spare the flash.
+void saveSetting(const char* key, const char* value) {
+    if (settings.getString(key, "") != value) {
+        settings.putString(key, value);
+    }
+}
+
+// Reads the Wi-Fi, the time zone and the PIN from flash. A build made with
+// src/config.h first copies its values there, so the builds from GitHub,
+// which have no config.h, use the values of the last build installed from a
+// computer.
+void loadNetworkSettings() {
+#ifdef HAVE_CONFIG_H
+    saveSetting("ssid", WIFI_SSID);
+    saveSetting("pass", WIFI_PASSWORD);
+    saveSetting("tz", TIME_ZONE);
+#ifdef WEB_PIN
+    saveSetting("pin", WEB_PIN);
+#else
+    saveSetting("pin", "");
+#endif
+#endif
+    wifiSsid = settings.getString("ssid", "");
+    wifiPassword = settings.getString("pass", "");
+    timeZone = settings.getString("tz", DEFAULT_TIME_ZONE);
+    webPin = settings.getString("pin", "");
+}
+
 void setup() {
     Serial.begin(115200);
 
@@ -1871,16 +2035,20 @@ void setup() {
 
     // The Cardputer keeps reconnecting on its own if the Wi-Fi drops, and the
     // time server is asked again every hour.
+    loadNetworkSettings();
     WiFi.mode(WIFI_STA);
     WiFi.setHostname(HOST_NAME);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    configTzTime(TIME_ZONE, "pool.ntp.org", "time.google.com");
+    if (!wifiSsid.isEmpty()) {
+        WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
+    }
+    configTzTime(timeZone.c_str(), "pool.ntp.org", "time.google.com");
     startWebServer();
+    updater::begin(FIRMWARE_BUILD, settings.getInt("sdBuild", 0));
 
     lastKeyMs = millis();
     pollStatus();
     render();
-    Serial.printf("[Dreo] Ready. Alarm %s\n", armedPreset < 0 ? "none" : armedName());
+    Serial.printf("[Dreo] Ready. Build %d. Alarm %s\n", FIRMWARE_BUILD, armedPreset < 0 ? "none" : armedName());
 }
 
 void loop() {
@@ -1892,6 +2060,7 @@ void loop() {
     updateScreenLight();
     pollStatus();
     startMdnsOnce();
+    pollUpdater();
 
     // A held arrow key keeps the frame waiting until the key comes up.
     if (acSendPending && !repeating && (long)(millis() - acSendAtMs) >= 0) {
@@ -1904,7 +2073,7 @@ void loop() {
         sentItem = NO_ITEM;
     }
     if (drawnFlash != flashIsOn() || drawnSentNotice != sentNoticeIsOn() || drawnAlarmNotice != alarmNoticeIsOn() ||
-        drawnInfo != infoIsOn()) {
+        drawnInfo != infoIsOn() || drawnUpdateReady != updateIsReady()) {
         screenDirty = true;
     }
     if (screenDirty) {
